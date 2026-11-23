@@ -1,0 +1,30 @@
+{
+  "timestamp": "2026-11-23T00:00:00",
+  "info": {"note": "hand-made fixture, not a real run"},
+  "tasks": [{"id": "0"}, {"id": "1"}],
+  "simulations": [
+    {
+      "id": "sim-a",
+      "task_id": "0",
+      "trial": 0,
+      "duration": 61.24,
+      "termination_reason": "user_stop",
+      "reward_info": {"reward": 1.0},
+      "messages": [
+        {"role": "user", "content": "hi", "usage": {"prompt_tokens": 900, "completion_tokens": 40, "cached_tokens": 0}},
+        {"role": "assistant", "content": "hello", "usage": {"prompt_tokens": 5000, "completion_tokens": 200, "cached_tokens": 0, "reasoning_tokens": 120}},
+        {"role": "tool", "content": "{}"},
+        {"role": "assistant", "content": "done", "usage": {"prompt_tokens": 9000, "completion_tokens": 150, "cached_tokens": 8000, "reasoning_tokens": 60}}
+      ]
+    },
+    {
+      "id": "sim-b",
+      "task_id": "1",
+      "trial": 0,
+      "duration": 3.0,
+      "termination_reason": "infrastructure_error",
+      "reward_info": null,
+      "messages": []
+    }
+  ]
+}
