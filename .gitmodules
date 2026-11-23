@@ -1,0 +1,4 @@
+[submodule "tau2"]
+	path = tau2
+	url = https://github.com/sierra-research/tau2-bench
+	shallow = true
