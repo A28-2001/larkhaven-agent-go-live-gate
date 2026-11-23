@@ -1,0 +1,24 @@
+# Smoke run (SPEC.md section 9). Train split only.
+# Measures counted vs cached tokens, whether >8K-token requests pass when mostly cached,
+# conversations per day under the free caps, error rate and minutes per conversation.
+run_id: smoke
+purpose: smoke test for model routing
+split: train
+num_tasks: 3
+trials: 1
+seed: 300
+agent:
+  model: groq/openai/gpt-oss-120b
+  args:
+    temperature: 0.0
+    reasoning_effort: medium   # Groq's default for gpt-oss, set explicitly so it is recorded
+user:
+  model: groq/openai/gpt-oss-20b
+  args:
+    temperature: 0.0
+    reasoning_effort: low      # tau2 2.0 runs its own user simulator at low effort
+max_concurrency: 1
+max_steps: 200
+max_errors: 10
+max_retries: 2
+retry_delay: 30

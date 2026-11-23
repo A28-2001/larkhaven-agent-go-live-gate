@@ -1,0 +1,42 @@
+# Models allowed under the $0 rule (SPEC.md section 2, rule 1).
+# The runner refuses to start if any model in a run config is not listed here.
+# Limits are free-tier limits as of `checked`. null means not verified yet.
+# Keep docs/limits.md in sync with this file.
+
+models:
+  groq/openai/gpt-oss-120b:
+    provider: groq
+    roles: [agent]
+    rpm: 30
+    rpd: 1000
+    tpm: 8000
+    tpd: 200000
+    cached_tokens_count_toward_limits: false
+    checked: 2026-11-23
+    source: https://console.groq.com/docs/rate-limits
+
+  groq/openai/gpt-oss-20b:
+    provider: groq
+    roles: [user, judge]
+    rpm: null   # TODO: read from the Groq console
+    rpd: null
+    tpm: null
+    tpd: null
+    checked: null
+    source: https://console.groq.com/docs/rate-limits
+
+  nvidia_nim/openai/gpt-oss-120b:
+    provider: nvidia
+    roles: [agent]   # fallback 1, only if Groq fails the smoke test
+    rpm: 40          # forum reports, not official
+    rpd: null
+    tpm: null
+    tpd: null
+    checked: null
+    source: https://build.nvidia.com/openai/gpt-oss-120b
+
+  # TODO: add the exact Gemini Flash and Flash-Lite model IDs from Google AI Studio
+  # (judge). Do not guess IDs. Avoid any ID listed for shutdown.
+
+  # TODO: add an open-weight Mistral model only if fallback 2 is needed,
+  # after checking which models the free Experiment plan includes.
