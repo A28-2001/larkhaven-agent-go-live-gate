@@ -306,7 +306,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     from dotenv import load_dotenv
 
-    load_dotenv(REPO_ROOT / ".env")
+    env_file = REPO_ROOT / ".env"
+    if env_file.exists():
+        # override=True: a key in .env wins over an old one exported in the shell.
+        load_dotenv(env_file, override=True)
+    else:
+        print("No .env file found. Using API keys from the shell environment.")
     check_keys(spec)
 
     record = resolved_record(spec, task_ids, state)

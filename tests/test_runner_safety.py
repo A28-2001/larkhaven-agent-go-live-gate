@@ -110,6 +110,22 @@ def test_request_too_large_stops_the_run():
         llm_patch.with_backoff(too_big, sleep=lambda s: None)()
 
 
+def test_bad_api_key_stops_the_run_without_retries():
+    calls = []
+
+    def bad_key():
+        calls.append(1)
+        raise litellm.BadRequestError(
+            message='GroqException - {"error":{"message":"Invalid API Key","code":"invalid_api_key"}}',
+            model="openai/gpt-oss-120b",
+            llm_provider="groq",
+        )
+
+    with pytest.raises(llm_patch.QuotaStop, match="auth"):
+        llm_patch.with_backoff(bad_key, sleep=lambda s: None)()
+    assert len(calls) == 1
+
+
 def test_unrelated_errors_are_not_retried():
     calls = []
 
