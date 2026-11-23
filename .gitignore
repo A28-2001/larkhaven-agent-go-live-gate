@@ -1,0 +1,17 @@
+# Secrets
+.env
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# tau2 working files: the raw monolithic results.json stays local.
+# Committed run data is the gzipped per-task files under data/runs/<run_id>/tasks/.
+data/runs/*/results.json
+data/runs/*/work/
+*.log
+
+# OS
+.DS_Store
