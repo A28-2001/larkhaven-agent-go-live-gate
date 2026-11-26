@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -42,9 +43,16 @@ PROVIDER_KEYS = {
     "mistral": "MISTRAL_API_KEY",
 }
 
-# Used only until a smoke run exists for the agent model. Estimates, not measurements.
-PRE_SMOKE_COUNTED_TOKENS = 15_000
-PRE_SMOKE_UNCACHED_TOKENS = 100_000
+# From tau2's own published retail run (gpt-4.1 agent and user, 456 conversations):
+# tau2/data/tau2/results/final/gpt-4.1-2025-04-14_retail_default_gpt-4.1-2025-04-14_4trials.json
+# Not our models. Used only until a real run of the same model exists in the ledger.
+# See docs/limits.md, "What a host must handle".
+PUBLISHED = {
+    "agent": {"tokens_per_conv": 57_118, "calls_per_conv": 12, "max_request": 10_575},
+    "user": {"tokens_per_conv": 5_780, "calls_per_conv": 7, "max_request": 3_071},
+}
+# Our models use other tokenizers, so allow this much headroom on the largest request.
+REQUEST_HEADROOM = 1.3
 
 
 class ModelSpec(BaseModel):
@@ -82,6 +90,15 @@ class RunSpec(BaseModel):
     def _one_selector(self) -> "RunSpec":
         if self.task_ids is not None and self.num_tasks is not None:
             raise ValueError("Set task_ids or num_tasks, not both")
+        return self
+
+    @model_validator(mode="after")
+    def _one_provider(self) -> "RunSpec":
+        # SPEC.md section 3: never mix providers inside a run.
+        if self.agent.provider != self.user.provider:
+            raise ValueError(
+                f"Agent ({self.agent.provider}) and user ({self.user.provider}) must use one provider per run"
+            )
         return self
 
     def model_ids(self) -> list[str]:
@@ -216,28 +233,58 @@ def check_resume_matches(path: Path, new: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------- plan
 
 
-def history_counted_tokens(agent_model: str) -> Optional[float]:
-    """Average counted agent tokens per finished conversation from earlier real runs."""
+def history_per_conversation(role: str, model: str) -> Optional[dict[str, float]]:
+    """Average counted tokens and calls per finished conversation from earlier real runs."""
     import csv
 
     if not LEDGER_PATH.exists():
         return None
-    total = convs = 0
+    tokens = calls = convs = 0
     with LEDGER_PATH.open() as f:
         for row in csv.DictReader(f):
-            if row["agent_model"] == agent_model and int(row["conversations_done"] or 0) > 0:
-                total += int(row["agent_counted_tokens"] or 0)
+            if row[f"{role}_model"] == model and int(row["conversations_done"] or 0) > 0:
+                tokens += int(row[f"{role}_counted_tokens"] or 0)
+                calls += int(row[f"{role}_calls"] or 0)
                 convs += int(row["conversations_done"])
-    return total / convs if convs else None
+    if not convs:
+        return None
+    return {"tokens_per_conv": tokens / convs, "calls_per_conv": calls / convs}
+
+
+def fit_to_limits(todo: int, tokens_per_conv: float, calls_per_conv: float,
+                  max_request: float, limits: dict[str, Any]) -> dict[str, Any]:
+    """How a run fits one model's free-tier limits. None means the limit is not known yet.
+
+    Assumes one conversation at a time, as the runner does by default.
+    """
+    rpm, tpm, rpd, tpd = (limits.get(k) for k in ("rpm", "tpm", "rpd", "tpd"))
+    minutes = [x for x in (calls_per_conv / rpm if rpm else None,
+                           tokens_per_conv / tpm if tpm else None) if x is not None]
+    minutes_per_conv = max(minutes) if minutes else None
+    per_day = [x for x in (rpd / calls_per_conv if rpd else None,
+                           tpd / tokens_per_conv if tpd else None,
+                           1440 / minutes_per_conv if minutes_per_conv else None) if x is not None]
+    conv_per_day = min(per_day) if per_day else None
+    warnings = []
+    if tpm and max_request * REQUEST_HEADROOM > tpm:
+        warnings.append(
+            f"largest request (~{max_request * REQUEST_HEADROOM:,.0f} tokens with headroom) is over the "
+            f"{tpm:,} tokens-per-minute cap; such requests can never pass (as on Groq)"
+        )
+    missing = [k for k, v in (("rpm", rpm), ("tpm", tpm), ("rpd", rpd)) if not v]
+    return {
+        "minutes_per_conv": minutes_per_conv,
+        "conv_per_day": conv_per_day,
+        "days": todo / conv_per_day if conv_per_day else None,
+        "warnings": warnings,
+        "missing": missing,
+    }
 
 
 def print_plan(spec: RunSpec, task_ids: list[str], done: int) -> None:
     n = len(task_ids) * spec.trials
     todo = max(0, n - done)
     free = load_free_models()
-    measured = history_counted_tokens(spec.agent.model)
-    per_conv = measured or PRE_SMOKE_COUNTED_TOKENS
-    label = "measured average from earlier runs" if measured else "pre-smoke estimate, not measured"
     print(f"Run {spec.run_id} ({spec.purpose})")
     print(f"  split={spec.split} tasks={len(task_ids)} trials={spec.trials} conversations={n} "
           f"already done={done} to run={todo}")
@@ -245,15 +292,23 @@ def print_plan(spec: RunSpec, task_ids: list[str], done: int) -> None:
     print(f"  agent: {spec.agent.model} {spec.agent.args}")
     print(f"  user:  {spec.user.model} {spec.user.args}")
     print(f"  concurrency={spec.max_concurrency} max_steps={spec.max_steps} seed={spec.seed}")
-    print(f"  agent tokens counted toward limits per conversation: ~{per_conv:,.0f} ({label})")
-    if not measured:
-        print(f"  without caching it could be ~{PRE_SMOKE_UNCACHED_TOKENS:,} per conversation")
-    tpd = (free.get(spec.agent.model) or {}).get("tpd")
-    if tpd:
-        est = todo * per_conv
-        print(f"  agent daily cap {tpd:,} tokens: ~{est:,.0f} needed, about {est / tpd:.1f} day(s) of quota")
-    else:
-        print("  agent daily token cap: unknown (fill configs/free_models.yaml)")
+    for role, m in (("agent", spec.agent), ("user", spec.user)):
+        measured = history_per_conversation(role, m.model)
+        est = {**PUBLISHED[role], **(measured or {})}
+        label = "measured in earlier runs" if measured else "tau2's published gpt-4.1 run, not this model"
+        total_calls = todo * est["calls_per_conv"]
+        total_tokens = todo * est["tokens_per_conv"]
+        print(f"  {role}: ~{est['calls_per_conv']:.0f} calls and ~{est['tokens_per_conv']:,.0f} tokens per "
+              f"conversation ({label}); this run ~{total_calls:,.0f} calls, ~{total_tokens:,.0f} tokens")
+        fit = fit_to_limits(todo, est["tokens_per_conv"], est["calls_per_conv"], est["max_request"],
+                            free.get(m.model) or {})
+        if fit["minutes_per_conv"] is not None:
+            print(f"    free limits allow ~{fit['minutes_per_conv']:.1f} min per conversation, "
+                  f"~{fit['conv_per_day']:.0f} conversations a day, ~{fit['days']:.1f} day(s) for this run")
+        for w in fit["warnings"]:
+            print(f"    WARNING: {w}")
+        if fit["missing"]:
+            print(f"    limits not filled in configs/free_models.yaml: {', '.join(fit['missing'])}")
 
 
 def done_conversations(results_path: Path) -> int:
@@ -355,6 +410,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         if status == "complete" and (tot.get("conversations_done", 0) < expected or tot.get("infra_errors")):
             status = "incomplete"
         stats = dict(llm_patch.STATS)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        with (run_dir / "api_stats.jsonl").open("a") as f:  # one line per invocation, by error kind
+            f.write(json.dumps({"timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                                "status": status, "stats": stats}) + "\n")
         ledger.append_ledger(LEDGER_PATH, {
             "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
             "run_id": spec.run_id, "status": status, **state,
@@ -368,6 +427,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         })
         print(f"\n{spec.run_id}: {status}. {tot.get('conversations_done', 0)}/{expected} conversations, "
               f"{tot.get('infra_errors', 0)} infrastructure errors. Ledger: data/ledger.csv")
+        kinds = {k.removeprefix("api_error_"): v for k, v in stats.items() if k.startswith("api_error_")}
+        if kinds:
+            print(f"API errors by kind: {kinds}. Retries: {stats.get('api_retries', 0)}.")
         if status in ("quota_stop", "incomplete", "interrupted"):
             print("Rerun the same command to resume (after the quota resets, if it was a quota stop).")
         if note:

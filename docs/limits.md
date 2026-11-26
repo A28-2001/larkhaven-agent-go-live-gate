@@ -6,21 +6,92 @@ The most reliable source for your own account is the provider console and the ra
 
 | Model | Role | Requests/min | Requests/day | Tokens/min | Tokens/day | Source | Status |
 |---|---|---|---|---|---|---|---|
-| `groq/openai/gpt-oss-120b` | agent | 30 | 1,000 | 8,000 | 200,000 | [Groq rate limits](https://console.groq.com/docs/rate-limits) | Official docs |
-| `groq/openai/gpt-oss-20b` | user simulator, judge fallback | [TODO] | [TODO] | [TODO] | [TODO] | Groq console | Not checked |
-| Gemini Flash `[exact ID TODO]` | judge | [TODO] | [TODO] | [TODO] | [TODO] | Google AI Studio | Public reports conflict |
-| Gemini Flash-Lite `[exact ID TODO]` | judge fallback, agent last resort | [TODO] | [TODO] | [TODO] | [TODO] | Google AI Studio | Public reports conflict |
-| `nvidia_nim/openai/gpt-oss-120b` | agent fallback 1 | about 40 | [TODO] | [TODO] | [TODO] | [NVIDIA](https://build.nvidia.com/openai/gpt-oss-120b) | Forum reports only |
-| Mistral open-weight `[model TODO]` | agent fallback 2 | 60 (1 per second) | [TODO] | 500,000 | [TODO monthly cap] | [Mistral help](https://help.mistral.ai/en/articles/225174-what-are-the-limits-of-the-free-tier) | Per-minute official, monthly not |
+| `gemini/gemma-4-31b-it` (Gemma 4 31B, Apache 2.0) | agent (from Nov 26, 2026) | [TODO] | [TODO] | [TODO] | [TODO] | AI Studio rate-limit page | Not checked. Google shows free-tier limits only in the dashboard |
+| `gemini/gemma-4-26b-a4b-it` (Gemma 4 26B A4B, Apache 2.0) | agent fallback 1 | [TODO] | [TODO] | [TODO] | [TODO] | AI Studio rate-limit page | Not checked |
+| `groq/openai/gpt-oss-120b` | ruled out as agent | 30 | 1,000 | 8,000 | 200,000 | [Groq rate limits](https://console.groq.com/docs/rate-limits) | Official docs. Ruled out, see smoke test below |
+| `groq/openai/gpt-oss-20b` | judge (proposed, different family from the agent) | [TODO] | [TODO] | [TODO] | [TODO] | Groq console | Not checked |
+| Gemini Flash `[exact ID TODO]` | judge fallback (same Google family as the agent) | [TODO] | [TODO] | [TODO] | [TODO] | Google AI Studio | Public reports conflict |
+| Gemini Flash-Lite `[exact ID TODO]` | user simulator, agent last resort | [TODO] | [TODO] | [TODO] | [TODO] | Google AI Studio | Public reports conflict |
+| `nvidia_nim/openai/gpt-oss-120b` | ruled out (trial terms) | about 40 | [TODO] | [TODO] | [TODO] | [NVIDIA](https://build.nvidia.com/openai/gpt-oss-120b) | Forum reports only. See Trial Terms below |
+| `mistral/mistral-small-2603` (Mistral Small 4, Apache 2.0) | ruled out (no free API, see below) | 60 (1 per second) | none shown | 20,000 | none shown | Mistral Limits page, Aakash's account | Account page, Nov 23, 2026 |
+| `mistral/mistral-large-2512` (Mistral Large 3, Apache 2.0, deprecated, retires Apr 30, 2027) | ruled out | 60 (1 per second) | none shown | 250,000 | none shown | Mistral Limits page, Aakash's account | Listed on the Limits page, but the API returns 403 "This model is not available in your subscription tier" and `/v1/models` does not list it (Nov 23, 2026) |
+| `mistral/ministral-14b-2512`, `-8b-`, `-3b-` | ruled out | about 2 (0.03 per second) | none shown | 40,000 | none shown | Mistral Limits page, Aakash's account | Too few requests per minute |
+
+## What a host must handle (measured Nov 26, 2026)
+
+From tau2's own published retail run (`tau2/data/tau2/results/final/gpt-4.1-2025-04-14_retail_default_gpt-4.1-2025-04-14_4trials.json`, 456 conversations, gpt-4.1 agent, older retail tasks, OpenAI tokenizer):
+
+| Measure | Median | p90 | Max |
+|---|---|---|---|
+| Largest single agent request (prompt tokens) | 6,950 | 9,160 | 10,575 |
+| Agent calls per conversation | 12 | 16 | 26 |
+| Agent prompt tokens per conversation | 54,746 | 82,054 | 173,354 |
+
+- 23% of conversations have a request over 8,000 tokens. None go over 15,000.
+- Mean agent prompt tokens per conversation: 57,118. User simulator: 5,779.
+- For the plan's ~205 conversations: about 11.7M agent prompt tokens and about 2,500 agent calls.
+- So a host needs a per-request or per-minute token cap of at least about 14,000 (room for a different tokenizer), and enough daily throughput to finish in a few weeks.
+
+## Search for other free hosts (Nov 26, 2026)
+
+| Host | Model | Verdict | Why |
+|---|---|---|---|
+| Google Gemini API, free tier | `gemma-4-31b-it`, `gemma-4-26b-a4b-it` (Apache 2.0) | Best fit, needs a test | Free of charge, no billing account. Native function calling and system instructions on the API. 256K context. Per-project limits are only shown in the AI Studio dashboard. |
+| Vercel AI Gateway | gpt-oss-120b, gpt-oss-20b | Likely out | Vercel's FAQ: "The team must add a valid payment method before using free credits." Free credit amount not stated by Vercel; free model subset not confirmed to include gpt-oss. gpt-oss-120b lists at $0.35 in, $0.75 out per 1M tokens. |
+| Cerebras | gpt-oss-120b | Out | Official docs: $5 trial credit that expires after 30 days; sources say a card is needed. |
+| Ollama Cloud | gpt-oss:120b | Out | Free plan replaced by pay-as-you-go around Oct 26-27, 2026 (third-party reports). |
+| SambaNova | gpt-oss-120b | Out | Free tier: 20 requests per day, 200K tokens per day. Under 2 conversations a day. |
+| Cloudflare Workers AI | gpt-oss-120b | Backup only | 10,000 free neurons a day; gpt-oss-120b costs 31,818 neurons per 1M input tokens. About 5 conversations a day, so about 6 weeks for the plan. Tool calling for this model not confirmed. |
+| OpenRouter | gpt-oss-120b:free | Out | 50 free requests a day (1,000 only after buying credits). About 4 conversations a day. The free gpt-oss-120b may have been removed. |
+
+Gemini API free-tier terms (effective Mar 23, 2026, [terms](https://aistudio.google.com/docs/terms)): Google may use prompts and outputs to improve products, and humans may review them; "Google won't claim ownership over that content"; no clause against publishing or benchmarking found; must be 18+; in the EEA, Switzerland or the UK only paid use is allowed; the API is described as "for developers building with Google AI models for professional or business purposes, not for consumer use". Gemma 4 license: Apache 2.0 ([model card](https://gemma.ai/models/gemma-4/model-card/)). Function calling on the API: [Gemma on the Gemini API](https://gemma.ai/deployment/gemini-api/).
 
 ## Groq prompt caching
 
 - Groq says cached tokens do not count toward rate limits for `gpt-oss-120b` (since Oct 2025). Source: [Groq prompt caching](https://console.groq.com/docs/prompt-caching).
-- Groq also says cached tokens are subtracted after processing, so the per-minute check may still see the full prompt first. [TODO: smoke test]
-- Cache hits are not guaranteed. Whether caching applies on the free tier: [TODO: smoke test].
+- Groq also says cached tokens are subtracted after processing, so the per-minute check may still see the full prompt first.
+- Cache hits are not guaranteed. Whether caching applies on the free tier is still unmeasured: no conversation finished.
+
+## Smoke test result on Groq (Nov 23, 2026)
+
+- One agent request was 8,064 tokens. Groq rejected it as "Request too large" against the 8,000 tokens-per-minute cap. A single request above the per-minute cap can never succeed, so waiting does not help.
+- The fixed part of every agent request is about 4,600 tokens (retail policy about 1,400, 16 tool definitions about 3,200; GPT-4o tokenizer estimate). Each turn and order lookup adds to it, so most retail conversations will pass 8,000.
+- Conclusion: the Groq free tier cannot run the agent for tau2 retail.
+- The user simulator (`gpt-oss-20b` on Groq) twice returned a malformed reply that Groq rejected: "Tool choice is none, but model called a tool". tau2 restarted the task each time.
+
+## NVIDIA API Trial Terms (read Nov 23, 2026, terms version Sept 19, 2025)
+
+Source: [NVIDIA API Trial Terms of Service](https://assets.ngc.nvidia.com/products/api-catalog/legal/NVIDIA%20API%20Trial%20Terms%20of%20Service.pdf). Not legal advice; these are the clauses that touch this project.
+
+- 1.2 and 1.4: trial use only, "for a limited time", "internal testing and evaluation purposes, not in production". NVIDIA "may extend trial service credits".
+- 4.2: you may not "distribute or make available to others any portion of the API Service or Generated Content". This conflicts with publishing transcripts in a public repo.
+- 3.3: NVIDIA collects prompts and outputs "to improve NVIDIA products and services, including AI models". Acceptable for synthetic data.
+- 11.2: NVIDIA "may at any time terminate the availability, or your use".
+- Credits vs rate limits only: unclear. A third-party page says credits ended in 2025. Forum users in Sept 2026 still describe 1,000 credits. Check the account page after sign-up.
+- The unauthenticated model list at `https://integrate.api.nvidia.com/v1/models` did not include gpt-oss on Nov 23, 2026, though the model page exists. Needs a key to confirm.
+- LiteLLM's `nvidia_nim` provider does not list `reasoning_effort` as a supported parameter. It would need to be passed through by hand.
+
+## Mistral terms (read Nov 23, 2026)
+
+**Conclusion (Nov 26, 2026): Mistral fails the $0 rule.** Mistral's [error glossary](https://docs.mistral.ai/resources/error-glossary) says: "Your Organization is on Free mode, where the main chat models have a limit of 0", and the fix is "On Free mode, enable pay-as-you-go." Its [Subscription docs](https://docs.mistral.ai/admin/billing-usage/subscriptions) say: "Pay-as-you-go is prepaid, so your Organization needs credits before you enable it." Checked on Aakash's account (read only, nothing changed): plan Free, no payment method, $0 credits, no spending limits, key type Studio. Test calls to ministral-14b, ministral-8b, mistral-medium-latest and codestral returned 402 `billing_no_api_budget_configured`; deepseek-v4-1-flash and glm-5-2 returned 403 `tier_not_allowed`. The admin Subscription page still says the free tier is "available by default", which contradicts the API. A third-party tracker dates the change to about Nov 5, 2026.
+
+- First test call on Nov 23, 2026: `mistral-small-2603` returned 429 "Rate limit exceeded" with header `x-ratelimit-limit-req-minute: 0`. The account's API request limit was 0 per minute at that time, so API access was not active yet.
+- Second test call on Nov 26, 2026: 402 "You need a subscription to access this API." (type `billing_no_api_budget_configured`, code 2314), still `x-ratelimit-limit-req-minute: 0`. The account needs a plan or API budget set up before any call works.
+- Models this key can see in `/v1/models` (Nov 23, 2026, chat models only): codestral, magistral-medium/small-latest, ministral 3B/8B/14B, mistral-medium (3, 3.5, 2604, latest), mistral-small-2603 and -latest, mistral-code, mistral-vibe-cli.
+- Limits read from Aakash's account on Nov 23, 2026 are in the table above. The page shows tokens per minute and requests per second per model, and no daily or monthly token cap. Other models on the page (`mistral-large-4` 20K TPM, `mistral-medium-latest` 20K TPM, third-party `deepseek-v4-1-flash-1017` and `glm-5-2` with no TPM shown) were not considered: not Apache 2.0, not open-weight, or terms unchecked.
+- The free API tier is now called "Free mode". Mistral: "Free mode (the default) has the lowest limits, intended for evaluation and prototyping." Numbers are only on your account's Limits page (admin.mistral.ai). Limits are per model and per organization. Source: [help 698531](https://help.mistral.ai/en/articles/698531-why-am-i-hitting-api-rate-limits-and-how-do-i-increase-them).
+- The old Experiment plan help page (225174) now returns 404.
+- No credit balance on the Free card of [mistral.ai/pricing](https://mistral.ai/pricing). A third-party page says a "$10/mo in API credits" line was removed on Oct 7, 2026, and that no card is needed. Not confirmed by Mistral.
+- Outputs: Commercial Terms (effective Sept 25, 2026) 3.1: "Customer ... owns all Output." No clause against benchmarking or publishing outputs was found. 3.2: do not present output as written by a human. Source: [Commercial Terms](https://legal.mistral.ai/terms/commercial-terms-of-service).
+- Who may use the API: the consumer terms (effective Oct 12, 2026) exclude "access to any of our APIs, which are limited to business customers". The Commercial Terms cover "the organization, company, or other entity that you represent". How a single person fits is not stated. Source: [Consumer terms](https://legal.mistral.ai/terms/row-consumer-terms).
+- Training: free-mode inputs and outputs may be used for training. Opt out under Admin panel > Privacy > "Data usage for improving our services". The opt-out does not cover Labs or Public Preview models. Source: [help 323757](https://help.mistral.ai/en/articles/323757-do-you-use-my-user-data-to-train-your-artificial-intelligence-models).
+- One account per person. Multiple accounts to get around limits are banned.
+- Open-weight models now listed: Mistral Small 4 (v26.03, Apache 2.0) and Ministral 3 14B/8B/3B (v25.12, Apache 2.0). Magistral Small and Devstral Small are retired. Mistral Large 4 uses a separate Mistral license. Free-mode availability per model is not stated. Source: [models overview](https://docs.mistral.ai/getting-started/models/).
+- LiteLLM supports Mistral tool calls. It only passes `reasoning_effort` for Magistral models, so Mistral Small 4 would run without a set reasoning level unless passed by hand.
 
 ## Other notes
 
 - Mistral's free Experiment plan may use API requests to train its models. Our data is synthetic, so this is acceptable, but it is recorded here.
+- Local models are not an option on this Mac (M2, 8 GB RAM). gpt-oss-20b needs about 16 GB.
 - Cerebras is not used: its free trial needs a card and the credit expires after 30 days, which breaks the $0 rule.
 - Gemini limits apply per project, and daily quotas reset at midnight Pacific time.

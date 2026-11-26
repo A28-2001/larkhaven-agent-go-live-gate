@@ -12,7 +12,7 @@ import pytest
 
 from gate import ledger, llm_patch
 from gate.models import NotFreeError, check_free
-from gate.runner import load_spec
+from gate.runner import fit_to_limits, load_spec
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -31,6 +31,17 @@ def _rate_limit(msg: str) -> litellm.RateLimitError:
     return litellm.RateLimitError(message=msg, llm_provider="groq", model="openai/gpt-oss-120b")
 
 
+def _gemini_429(quota_id: str, limit: int, retry: str = "34s") -> litellm.RateLimitError:
+    body = (
+        'GeminiException - {"error": {"code": 429, "message": "You exceeded your current quota, please check '
+        "your plan and billing details. * Quota exceeded for metric: "
+        f"generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: {limit}, "
+        f'model: gemma-4-31b-it", "status": "RESOURCE_EXHAUSTED", "details": [{{"quotaId": "{quota_id}"}}, '
+        f'{{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "{retry}"}}]}}}}'
+    )
+    return litellm.RateLimitError(message=body, llm_provider="gemini", model="gemma-4-31b-it")
+
+
 # ----------------------------------------------------------------- free models
 
 
@@ -42,6 +53,20 @@ def test_tau2_paid_defaults_are_rejected():
 
 def test_free_models_pass():
     check_free(["groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"])
+
+
+def test_gemma_agent_models_are_on_the_free_list():
+    check_free(["gemini/gemma-4-31b-it", "gemini/gemma-4-26b-a4b-it"])
+
+
+def test_one_provider_per_run(tmp_path):
+    p = tmp_path / "mixed.yaml"
+    p.write_text(
+        "run_id: mixed\npurpose: test\nsplit: train\nnum_tasks: 1\n"
+        "agent: {model: gemini/gemma-4-31b-it}\nuser: {model: groq/openai/gpt-oss-20b}\n"
+    )
+    with pytest.raises(ValueError, match="one provider per run"):
+        load_spec(p)
 
 
 def test_smoke_config_is_valid_and_free():
@@ -126,6 +151,66 @@ def test_bad_api_key_stops_the_run_without_retries():
     assert len(calls) == 1
 
 
+def test_gemini_daily_quota_stops_the_run():
+    def capped():
+        raise _gemini_429("GenerateRequestsPerDayPerProjectPerModel-FreeTier", 14400)
+
+    with pytest.raises(llm_patch.QuotaStop, match="daily_cap"):
+        llm_patch.with_backoff(capped, sleep=lambda s: None)()
+
+
+def test_gemini_per_minute_quota_waits_as_long_as_asked():
+    calls, sleeps = [], []
+
+    def busy():
+        calls.append(1)
+        if len(calls) == 1:
+            raise _gemini_429("GenerateContentInputTokensPerModelPerMinute-FreeTier", 15000, retry="34s")
+        return "ok"
+
+    assert llm_patch.with_backoff(busy, sleep=sleeps.append)() == "ok"
+    assert sleeps and sleeps[0] >= 35
+
+
+def test_gemini_model_with_no_free_quota_stops_the_run():
+    def no_quota():
+        raise _gemini_429("GenerateRequestsPerMinutePerProjectPerModel-FreeTier", 0)
+
+    with pytest.raises(llm_patch.QuotaStop, match="no_free_quota"):
+        llm_patch.with_backoff(no_quota, sleep=lambda s: None)()
+
+
+def test_gemini_bad_key_stops_the_run():
+    def bad_key():
+        raise litellm.BadRequestError(
+            message='GeminiException - {"error": {"code": 400, "message": "API key not valid. Please pass a '
+                    'valid API key.", "status": "INVALID_ARGUMENT", "details": [{"reason": "API_KEY_INVALID"}]}}',
+            model="gemma-4-31b-it",
+            llm_provider="gemini",
+        )
+
+    with pytest.raises(llm_patch.QuotaStop, match="auth"):
+        llm_patch.with_backoff(bad_key, sleep=lambda s: None)()
+
+
+def test_gemini_input_too_long_stops_the_run():
+    def too_long():
+        raise litellm.BadRequestError(
+            message="GeminiException - The input token count (300000) exceeds the maximum number of tokens "
+                    "allowed (262144).",
+            model="gemma-4-31b-it",
+            llm_provider="gemini",
+        )
+
+    with pytest.raises(llm_patch.QuotaStop, match="too_large"):
+        llm_patch.with_backoff(too_long, sleep=lambda s: None)()
+
+
+def test_groq_retry_hint_with_minutes():
+    exc = _rate_limit("Rate limit reached on tokens per minute (TPM). Please try again in 1m26.4s.")
+    assert llm_patch.retry_hint_seconds(exc) == pytest.approx(86.4)
+
+
 def test_unrelated_errors_are_not_retried():
     calls = []
 
@@ -136,6 +221,27 @@ def test_unrelated_errors_are_not_retried():
     with pytest.raises(ValueError):
         llm_patch.with_backoff(bad, sleep=lambda s: None)()
     assert len(calls) == 1
+
+
+# ----------------------------------------------------------------- plan math
+
+
+def test_fit_flags_requests_over_the_per_minute_cap():
+    # Groq's free tier: a 10,575-token request can never fit under 8,000 tokens a minute.
+    fit = fit_to_limits(205, 57_118, 12, 10_575, {"rpm": 30, "tpm": 8000, "rpd": 1000, "tpd": 200_000})
+    assert fit["warnings"] and "8,000" in fit["warnings"][0]
+
+
+def test_fit_math_uses_the_tightest_limit():
+    fit = fit_to_limits(205, 57_118, 12, 10_575, {"rpm": 30, "tpm": 15_000, "rpd": 14_400})
+    assert fit["minutes_per_conv"] == pytest.approx(57_118 / 15_000)  # tokens bind, not requests
+    assert fit["conv_per_day"] == pytest.approx(1440 / (57_118 / 15_000))
+    assert fit["warnings"] == [] and fit["missing"] == []
+
+
+def test_fit_reports_unknown_limits():
+    fit = fit_to_limits(3, 57_118, 12, 10_575, {})
+    assert fit["minutes_per_conv"] is None and fit["missing"] == ["rpm", "tpm", "rpd"]
 
 
 # ----------------------------------------------------------------- usage

@@ -43,16 +43,16 @@ Read this whole file before writing any code. When something here conflicts with
 
 | Role | Primary | Fallbacks, in order | Notes |
 |---|---|---|---|
-| Agent under test | `groq/openai/gpt-oss-120b` (Groq free tier) | 1. gpt-oss-120b on NVIDIA build.nvidia.com (free endpoint). 2. An open-weight Mistral model on Mistral's free Experiment plan. 3. Gemini Flash-Lite (last resort). | Groq does not count cached tokens toward its limits, and tau2 resends a growing prompt every turn, so most input should be cached. Switch to the next fallback only if the smoke test shows fewer than [N, suggested 5] conversations a day within the free caps, or an API error rate above 5%. Fallback 3 breaks the self-hosting framing in section 11. |
-| User simulator (fake customer) | `groq/openai/gpt-oss-20b` (Groq free tier) | none | Separate per-model quota from the agent. Not local: the laptop has 8GB RAM. Much weaker than tau2's default simulator (gpt-4.1), so expect more simulator-caused failures. |
-| Judge | Gemini Flash (Google AI Studio free tier) | Gemini Flash-Lite | Must be a different model family from the agent. If the agent moves to Gemini, move the judge to Groq gpt-oss-20b and note it. Batch several transcripts per judge call. Avoid any Gemini model ID listed for shutdown. Also used for tau2's NL assertions and the `tau2 review` comparison. |
+| Agent under test | `gemini/gemma-4-31b-it` (Gemma 4 31B, Apache 2.0, Gemini API free tier, no billing account) | 1. `gemini/gemma-4-26b-a4b-it` (same API, its own limits). 2. gpt-oss-120b on Cloudflare Workers AI's free daily allowance (about 5 conversations a day; tool calling not confirmed). 3. Gemini Flash-Lite (last resort). | Chosen Nov 26, 2026, after Groq, NVIDIA and Mistral failed (section 16). Native function calling on the Gemini API. Switch to the next fallback only if the smoke test shows fewer than [N, suggested 5] conversations a day within the free limits, or an API error rate above 5%. Fallback 3 breaks the self-hosting framing in section 11. |
+| User simulator (fake customer) | Gemini Flash-Lite on the Gemini API free tier `[exact ID TODO, from the live model list]` | Another current Gemini Flash or Flash-Lite ID | Same provider as the agent (one provider per run), with its own per-model limits. Avoid any ID listed for shutdown. Not local: the laptop has 8GB RAM. May be weaker than tau2's default simulator (gpt-4.1), so expect some simulator-caused failures. Groq gpt-oss-20b was dropped: it twice sent malformed replies in the Nov 23 smoke test. |
+| Judge | Groq `openai/gpt-oss-20b` (Groq free tier) [Aakash to confirm] | Gemini Flash (same Google family as the agent; say so in the memo if used) | Must be a different model family from the agent. Gemma and Gemini are both Google models, so the judge moves to Groq gpt-oss-20b, as this rule already planned for a Gemini agent. Groq caps a request at 8K tokens a minute, so the judge may get one transcript per call, not a batch. Measure transcript sizes before the judge phase. Also used for tau2's NL assertions and the `tau2 review` comparison. |
 
 Model rules:
 - **One provider per run.** Never mix providers inside a run, because serving setups differ. Record the provider and exact model ID in every run config.
 - **Override tau2's paid defaults.** At commit `768f3d8`, `src/tau2/config.py` defaults to paid models: agent and user `gpt-4.1-2025-04-14`, NL assertion judge `gpt-5.4-mini-2026-03-17`, communicate judge `gpt-5.5`, reviewer `claude-opus-4-5`. Every run config overrides each one it uses with a free model. The runner refuses to start if any model ID is not on the free list.
-- **Mistral's free plan may use API requests for training.** Fine for synthetic data. Note it in `docs/limits.md`.
+- **Google's free tier may use prompts and outputs to improve its products, and people may review them.** Fine for synthetic data. Never send anything else. Noted in `docs/limits.md`.
 
-**Setup:** look up and record the current free-tier limits (requests per minute and day, tokens per minute and day) for every model used, with the date, in `docs/limits.md`. For Groq, also record whether prompt caching applies on the free tier, and whether the per-minute check counts cached tokens before the request runs. Record exact model IDs in every run config.
+**Setup:** look up and record the current free-tier limits (requests per minute and day, tokens per minute and day) for every model used, with the date, in `docs/limits.md`. Google shows free-tier limits only in the AI Studio dashboard, so record them from there. For the agent's provider, also record whether prompt caching applies on the free tier. Record exact model IDs in every run config.
 
 ### Software
 
@@ -69,7 +69,7 @@ Model rules:
 
 ### Accounts (all free)
 
-Groq API key, Google AI Studio API key, GitHub. Only if a fallback is needed: NVIDIA build.nvidia.com key, Mistral API key.
+Google AI Studio API key (no billing account linked), Groq API key (judge), GitHub. Only if a fallback is needed: Cloudflare account.
 
 ---
 
@@ -235,7 +235,7 @@ Task success with a task-level bootstrap 95% CI (Wilson shown for reference); pa
 
 | Run | Split | Tasks | Trials | Purpose |
 |---|---|---|---|---|
-| Smoke | train | 3 to 5 | 1 | Measure counted vs cached tokens, whether requests over 8K tokens pass when mostly cached, conversations per day under the caps, errors, minutes per conversation. Decide model routing. |
+| Smoke | train | 3 to 5 | 1 | Measure tokens per conversation (cached and uncached), whether Gemma 4's tool calls work through LiteLLM and tau2, conversations per day under the free limits, errors, minutes per conversation. Decide model routing. |
 | v1 | train | 30, covering every edited clause | 1 | Find failure types. Tag `v1` before this run. |
 | v1 baseline | test | 40 | 1 | Held-out baseline. After the `prereg` tag. Scores only, no transcripts read. |
 | Personas | train | [10] tasks x 2 personas | 1 | Difficult customers, reported separately |
@@ -245,7 +245,7 @@ Task success with a task-level bootstrap 95% CI (Wilson shown for reference); pa
 
 Total before stretch: about 205 conversations.
 
-Quota math (estimate, confirm in the smoke test): about 100K agent tokens per conversation without caching, about 10K to 20K counted with caching. That is 10 to 20 conversations a day under Groq's 200K daily cap, so roughly 10 to 20 days of runs.
+Quota math (from tau2's published gpt-4.1 retail run, confirm in the smoke test): about 12 agent calls and 57K agent prompt tokens per conversation, and the largest single request is about 10.6K tokens. The ~205 conversations need about 2,500 agent calls and 11.7M agent tokens, plus about 1,400 user-simulator calls and 1.2M tokens. Gemma 4's free-tier limits: [TODO, from the AI Studio dashboard]. The runner's dry run prints how a run fits the limits in `configs/free_models.yaml`.
 
 Fixes may change the agent's system prompt, tool-use instructions or guard rules. They may not change the tasks, the policy edits or the scoring. Freeze with tag `v2` before the final run.
 
@@ -329,12 +329,12 @@ If time gets short, protect this order: smoke test, `prereg` tag, v1 and v1 base
 
 | Risk | Fallback |
 |---|---|
-| Groq rejects long requests (8K tokens per minute), or caching does not apply on the free tier | Agent fallbacks in order (section 3): NVIDIA gpt-oss-120b, then an open-weight Mistral model, then Gemini Flash-Lite (drops the self-hosting framing; judge moves to Groq gpt-oss-20b). Log in `DEVIATIONS.md`. |
+| The agent's free limits are too low or change, or Gemma 4's tool calls fail (Groq, NVIDIA and Mistral already failed; see section 16) | Agent fallbacks in order (section 3): Gemma 4 26B A4B, then gpt-oss-120b on Cloudflare Workers AI (slow), then Gemini Flash-Lite (drops the self-hosting framing). Log in `DEVIATIONS.md`. |
 | A tau2 default points at a paid model | Runner refuses to start unless every model ID is on the free list. |
 | Free quotas lower than expected | Pre-registered fallback: final run as 40 x 1, trial 2 dated later. No deadline, so slower runs are acceptable. |
 | Overnight crash burns a quota day | Resumable runner, per-conversation checkpoints, 2-task dry run before launches, check each morning. |
 | Low judge agreement | Database check and said-vs-did stay the gate; judge reported as secondary with its kappa. |
-| Simulator drives failures (gpt-oss-20b is weaker than tau2's default) | Simulator audit; pre-registered exclusion rule; reported separately. |
+| Simulator drives failures (Gemini Flash-Lite may be weaker than tau2's default, gpt-4.1) | Simulator audit; pre-registered exclusion rule; reported separately. |
 | Said-vs-did finds very few cases | Describe the failure type on all runs; report counts next to rates; the 2x2 still shows the result. |
 | A tau2 label looks wrong | Check tau2's `task_issues/` first. Flag in `DEVIATIONS.md`; never silently change it. |
 | Results files too large for GitHub | Gzip, one file per task, each under 50 MiB. |
@@ -381,8 +381,20 @@ Checked against tau2-bench commit `768f3d8` (Nov 20, 2026) and provider docs on 
 - tau2's default concurrency is 3. The runner allows 1 or 2.
 
 **Not verified yet (check during setup)**
-- Whether Groq prompt caching applies on the free tier, and whether the 8K per-minute check counts the full prompt before caching.
-- Real token use per conversation. The 100K uncached and 10K to 20K cached figures are estimates.
-- NVIDIA build.nvidia.com limits and terms for gpt-oss-120b (forum posts say about 40 requests/min).
-- Mistral free plan monthly cap, and which open-weight models it includes.
-- Gemini free-tier requests per day for Flash and Flash-Lite (public reports conflict).
+- Whether Groq prompt caching applies on the free tier, and whether the 8K per-minute check counts the full prompt before caching. *Moot: Groq is no longer the agent (see below).*
+- Real token use per conversation. The 100K uncached and 10K to 20K cached figures are estimates. *tau2's published gpt-4.1 run gives about 57K agent prompt tokens per conversation (section 9). Confirm with Gemma 4 in the smoke test.*
+- NVIDIA build.nvidia.com limits and terms for gpt-oss-120b (forum posts say about 40 requests/min). *Resolved: ruled out (see below).*
+- Mistral free plan monthly cap, and which open-weight models it includes. *Resolved: ruled out (see below).*
+- Gemini free-tier requests per day for Flash and Flash-Lite (public reports conflict). *Still open. Google now shows free-tier limits only in the AI Studio dashboard.*
+- Gemma 4 free-tier limits, and whether its tool calls work through LiteLLM and tau2. *Added Nov 26, 2026.*
+
+**Routing change (Nov 26, 2026, approved by Aakash)**
+
+Details and sources are in `docs/limits.md`.
+- Groq smoke test (Nov 23): one agent request was 8,064 tokens, and Groq rejected it against its 8,000 tokens-per-minute cap. A request above that cap can never pass. In tau2's published gpt-4.1 retail run, 23% of conversations have a request over 8,000 tokens (largest 10,575). Groq is ruled out for the agent. The Groq user simulator (gpt-oss-20b) also twice sent malformed replies that Groq rejected.
+- NVIDIA build.nvidia.com: its trial terms (Sept 19, 2025) allow only "internal testing and evaluation", may use credits, and section 4.2 forbids distributing Generated Content. That conflicts with publishing transcripts. Ruled out.
+- Mistral: its docs say Free mode gives the main chat models "a limit of 0", and API use needs prepaid pay-as-you-go credits. On Aakash's account every model refused. Ruled out by the $0 rule.
+- Other hosts checked: Cerebras (expiring trial, card), Ollama Cloud (free plan ended), SambaNova and OpenRouter (too few requests a day), Vercel AI Gateway (needs a payment method), Cloudflare Workers AI (about 5 conversations a day; kept as a slow fallback).
+- New routing: agent `gemini/gemma-4-31b-it` (Gemma 4 31B, Apache 2.0, open-weight, native function calling on the Gemini API free tier). User simulator: Gemini Flash-Lite on the same API (one provider per run). Judge: Groq gpt-oss-20b, because the judge must be a different family from the agent [Aakash to confirm].
+- The self-hosting framing in section 11 still holds: Gemma 4 is open-weight and smaller to host than gpt-oss-120b.
+- The runner now refuses a run whose agent and user simulator use different providers, and its dry run warns when the largest expected request is over a model's per-minute token cap.
