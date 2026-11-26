@@ -1,0 +1,1 @@
+run_id,task_id,trial,reward,termination_reason,infra_error,duration_s,n_messages,agent_calls,agent_prompt_tokens,agent_cached_tokens,agent_completion_tokens,agent_reasoning_tokens,agent_max_prompt_tokens,user_calls,user_prompt_tokens,user_cached_tokens,user_completion_tokens

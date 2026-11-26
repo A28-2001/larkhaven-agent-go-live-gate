@@ -1,0 +1,37 @@
+run_id: smoke
+purpose: smoke test for model routing
+created_utc: '2026-11-23T07:33:40+00:00'
+git_commit: 791317a6c56cb76961f72439c1a08261609e1604
+git_dirty: false
+tau2_commit: 768f3d8fe8528b4f32a5096f9ed008ae50f48ead
+domain: retail
+split: train
+task_ids:
+- '0'
+- '1'
+- '2'
+trials: 1
+seed: 300
+agent:
+  model: groq/openai/gpt-oss-120b
+  args:
+    temperature: 0.0
+    reasoning_effort: medium
+  provider: groq
+user:
+  model: groq/openai/gpt-oss-20b
+  args:
+    temperature: 0.0
+    reasoning_effort: low
+  provider: groq
+temperature:
+  agent: 0.0
+  user: 0.0
+max_steps: 200
+max_errors: 10
+max_concurrency: 1
+policy_file: tau2/data/tau2/domains/retail/policy.md
+policy_sha256: 2c9652afbce57d6e087768d37cda64d31c53d50b3e3225cfdb791bac66466467
+evaluation: tau2 env evaluation type (database end state only)
+communicate_scorer: substring (no LLM)
+patches: 'gate.llm_patch: backoff, quota stop, cached-token usage'

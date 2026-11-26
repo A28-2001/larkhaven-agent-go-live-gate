@@ -283,6 +283,29 @@ def test_run_outputs_and_totals(tmp_path):
     assert tot["agent_max_prompt_tokens"] == 9000
 
 
+def test_scrub_removes_local_paths_and_account_ids():
+    from gate.models import REPO_ROOT
+
+    text = (f'File "{REPO_ROOT}/src/gate/llm_patch.py", line 83; File "{Path.home()}/x.py"; '
+            "organization `org_01abcdef2345gh` service tier `on_demand`")
+    out = ledger.scrub(text)
+    assert str(Path.home()) not in out and "org_01abcdef2345gh" not in out
+    assert '"<repo>/src/gate/llm_patch.py"' in out and "org_[redacted]" in out
+
+
+def test_stale_task_files_are_removed(tmp_path):
+    (tmp_path / "tasks").mkdir()
+    (tmp_path / "tasks" / "9.json.gz").write_bytes(b"old")
+    ledger.write_run_outputs("fixture", FIXTURES / "results_min.json", tmp_path)
+    assert {p.name for p in (tmp_path / "tasks").iterdir()} == {"0.json.gz", "1.json.gz"}
+
+
+def test_ledger_note_is_scrubbed(tmp_path):
+    path = tmp_path / "ledger.csv"
+    ledger.append_ledger(path, {"run_id": "a", "note": "Request too large in organization `org_01abcdef2345gh`"})
+    assert "org_01abcdef2345gh" not in path.read_text()
+
+
 def test_ledger_appends_with_header(tmp_path):
     path = tmp_path / "ledger.csv"
     ledger.append_ledger(path, {"run_id": "a", "status": "complete"})

@@ -5,9 +5,29 @@ from __future__ import annotations
 import csv
 import gzip
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+
+from gate.models import REPO_ROOT
+
+# Provider account IDs that show up in error messages (Groq: "organization `org_...`").
+_ACCOUNT_IDS = re.compile(r"\borg_[a-z0-9]{6,}\b", re.IGNORECASE)
+
+
+def scrub(text: str) -> str:
+    """Remove local paths and provider account IDs from text that will be committed.
+
+    Run outputs go into a public repo. tau2 saves Python tracebacks for failed
+    conversations, and those carry absolute paths on this machine.
+    """
+    text = text.replace(str(REPO_ROOT), "<repo>")
+    home = str(Path.home())
+    if len(home) > 1:
+        text = text.replace(home, "~")
+    return _ACCOUNT_IDS.sub("org_[redacted]", text)
+
 
 LEDGER_COLUMNS = [
     "timestamp_utc", "run_id", "status", "git_commit", "git_dirty", "tau2_commit",
@@ -37,7 +57,7 @@ def append_ledger(path: Path, row: dict[str, Any]) -> None:
         w = csv.DictWriter(f, fieldnames=LEDGER_COLUMNS, extrasaction="raise")
         if new:
             w.writeheader()
-        w.writerow({k: row.get(k, "") for k in LEDGER_COLUMNS})
+        w.writerow({k: scrub(v) if isinstance(v := row.get(k, ""), str) else v for k in LEDGER_COLUMNS})
 
 
 def _termination(sim: dict) -> str:
@@ -87,7 +107,12 @@ def summarize_conversation(run_id: str, sim: dict) -> dict[str, Any]:
 
 
 def write_run_outputs(run_id: str, results_path: Path, out_dir: Path) -> list[dict[str, Any]]:
-    """Write conversations.csv, gzipped per-task files and run_info.json.gz. Return rows."""
+    """Write conversations.csv, gzipped per-task files and run_info.json.gz. Return rows.
+
+    results.json is the source of truth: task files for conversations it no longer
+    holds (tau2 drops infrastructure errors on resume) are removed. Text is scrubbed
+    of local paths and account IDs.
+    """
     results = json.loads(results_path.read_text())
     sims = results.get("simulations") or []
     rows = [summarize_conversation(run_id, s) for s in sims]
@@ -105,15 +130,19 @@ def write_run_outputs(run_id: str, results_path: Path, out_dir: Path) -> list[di
     task_defs = {str(t.get("id")): t for t in results.get("tasks") or []}
     tasks_dir = out_dir / "tasks"
     tasks_dir.mkdir(exist_ok=True)
+    keep = {f"{task_id}.json.gz" for task_id in by_task}
+    for old in tasks_dir.glob("*.json.gz"):
+        if old.name not in keep:
+            old.unlink()
     for task_id, task_sims in by_task.items():
         payload = {"run_id": run_id, "task": task_defs.get(task_id), "simulations": task_sims}
         p = tasks_dir / f"{task_id}.json.gz"
         with gzip.open(p, "wt") as f:
-            json.dump(payload, f)
+            f.write(scrub(json.dumps(payload)))
         if p.stat().st_size > 50 * 1024 * 1024:
             raise RuntimeError(f"{p} is over 50 MiB; split it before committing")
     with gzip.open(out_dir / "run_info.json.gz", "wt") as f:
-        json.dump({"timestamp": results.get("timestamp"), "info": results.get("info")}, f)
+        f.write(scrub(json.dumps({"timestamp": results.get("timestamp"), "info": results.get("info")})))
     return rows
 
 
