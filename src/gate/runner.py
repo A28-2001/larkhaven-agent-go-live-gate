@@ -236,22 +236,40 @@ def check_resume_matches(path: Path, new: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------- plan
 
 
-def history_per_conversation(role: str, model: str) -> Optional[dict[str, float]]:
-    """Average counted tokens and calls per finished conversation from earlier real runs."""
+def history_per_conversation(role: str, spec: RunSpec, limits: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Tokens and calls per conversation from the latest earlier run of the same agent and user models.
+
+    The latest run, not an average over all runs: it reflects the current setup (for example,
+    smoke-gemma's conversations were cut short by a simulator problem fixed in smoke-gemma-2).
+    Tokens are those the per-minute cap counts: input tokens, plus output when the model's
+    `tpm_counts` is "total". Cached input counts unless `cached_tokens_count_toward_limits` is false.
+    """
     import csv
 
     if not LEDGER_PATH.exists():
         return None
-    tokens = calls = convs = 0
+    latest = None
     with LEDGER_PATH.open() as f:
         for row in csv.DictReader(f):
-            if row[f"{role}_model"] == model and int(row["conversations_done"] or 0) > 0:
-                tokens += int(row[f"{role}_counted_tokens"] or 0)
-                calls += int(row[f"{role}_calls"] or 0)
-                convs += int(row["conversations_done"])
-    if not convs:
+            if (row["agent_model"] == spec.agent.model and row["user_model"] == spec.user.model
+                    and int(row["conversations_done"] or 0) > 0):
+                latest = row
+    if latest is None:
         return None
-    return {"tokens_per_conv": tokens / convs, "calls_per_conv": calls / convs}
+    convs = int(latest["conversations_done"])
+    tokens = int(latest[f"{role}_prompt_tokens"] or 0)
+    if limits.get("cached_tokens_count_toward_limits") is False:
+        tokens -= int(latest[f"{role}_cached_tokens"] or 0)
+    if limits.get("tpm_counts") == "total":
+        tokens += int(latest[f"{role}_completion_tokens"] or 0)
+    out: dict[str, Any] = {
+        "run_id": latest["run_id"],
+        "tokens_per_conv": tokens / convs,
+        "calls_per_conv": int(latest[f"{role}_calls"] or 0) / convs,
+    }
+    if role == "agent" and latest.get("agent_max_prompt_tokens"):
+        out["max_request"] = int(latest["agent_max_prompt_tokens"])
+    return out
 
 
 def fit_to_limits(todo: int, tokens_per_conv: float, calls_per_conv: float,
@@ -308,10 +326,15 @@ def print_plan(spec: RunSpec, task_ids: list[str], done: int) -> None:
             "calls_per_conv": PUBLISHED[role]["calls_per_conv"],
             "max_request": PUBLISHED[role]["max_request"] * ratio,
         }
-        measured = history_per_conversation(role, m.model)
-        est = {**published, **(measured or {})}
+        measured = history_per_conversation(role, spec, limits)
+        est = dict(published)
+        if measured:
+            est["tokens_per_conv"] = measured["tokens_per_conv"]
+            est["calls_per_conv"] = measured["calls_per_conv"]
+            # A few conversations understate the largest request, so keep the larger of the two.
+            est["max_request"] = max(published["max_request"], measured.get("max_request", 0))
         source = "measured" if limits.get("tokenizer_ratio") else "assumed"
-        label = ("measured in earlier runs" if measured
+        label = (f"measured in run {measured['run_id']}" if measured
                  else f"tau2's published gpt-4.1 run x {ratio} tokenizer ratio ({source}), not this model")
         total_calls = todo * est["calls_per_conv"]
         total_tokens = todo * est["tokens_per_conv"]

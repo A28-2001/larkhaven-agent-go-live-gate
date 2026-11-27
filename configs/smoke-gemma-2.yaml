@@ -1,0 +1,16 @@
+run_id: smoke-gemma-2
+purpose: rerun of smoke-gemma with thinking on for the user simulator (SPEC.md section 16)
+split: train
+num_tasks: 3
+trials: 1
+seed: 300
+# Agent: same as smoke-gemma. Thinking stays at the provider default (on for Gemma 4).
+agent: {model: gemini/gemma-4-31b-it, args: {temperature: 0.0}}
+# User simulator: thinking on. Without it, Flash Lite sometimes sent ###STOP### in the same
+# message as confirming, before the agent acted (smoke-gemma, tasks 0 and 1).
+user: {model: gemini/gemini-3.5-flash-lite, args: {temperature: 0.0, reasoning_effort: medium}}
+max_concurrency: 1
+max_steps: 200
+max_errors: 10
+max_retries: 2
+retry_delay: 30

@@ -41,6 +41,49 @@ Run with tau2's real retail agent prompt (system prompt, policy and all 16 tools
 - The free endpoint was very busy. Gemma 4 31B: 11 of 14 calls got 503 "This model is currently experiencing high demand"; 3 of 4 turns got through after retries. Gemma 4 26B: 5 of 5 calls got 503. Gemini 3.5 Flash Lite: 1 of 1 call fine, 0.5 seconds.
 - The runner now retries up to 12 times with waits capped at 2 minutes, so a busy spike does not restart a conversation.
 
+## Gemma smoke test (Nov 26, 2026, run `smoke-gemma`, commit f4360e8)
+
+3 train tasks (0, 1, 2), 1 trial. Agent `gemini/gemma-4-31b-it`, user simulator `gemini/gemini-3.5-flash-lite`, both temperature 0, thinking at the provider default.
+
+| Task | Reward | Minutes | Agent calls | Agent prompt tokens | Cached | Largest request | User calls |
+|---|---|---|---|---|---|---|---|
+| 0 | 0 | 9.5 | 6 | 34,082 | 18,111 | 7,786 | 4 |
+| 1 | 0 | 13.8 | 6 | 35,788 | 8,058 | 7,710 | 3 |
+| 2 | 1 | 21.8 | 14 | 101,155 | 46,310 | 9,936 | 5 |
+
+- 3 of 3 conversations finished, 0 infrastructure errors, 45 minutes in all.
+- API calls: 88, of which 50 got a retryable error (503 "high demand" and 429 per-minute limits are counted together). Every one was absorbed by the backoff; no conversation was lost.
+- The largest request was 9,936 Gemma tokens, 62% of the 16,000-a-minute cap.
+- 42% of agent prompt tokens were cached (Gemini implicit caching works on the free tier). Whether cached tokens count toward the per-minute cap is not known.
+- Thinking: about 75% of Gemma's output tokens were reasoning (5,943 of 7,623).
+- Gemma's tool use was correct in all three: it verified the customer, checked product variants, followed the policy's confirmation step, and in task 2 made the exact expected return.
+- **Both 0 scores were caused by the user simulator.** In tasks 0 and 1, Gemma asked for confirmation before the exchange. Flash Lite confirmed, said goodbye and sent `###STOP###` in the same message, so the conversation ended before the exchange. tau2's guideline: "If the instruction goal is satisfied, generate the '###STOP###' token".
+
+Replay of that exact moment (tau2's own user prompt and message history, 2 tries per task, 4 per setting):
+
+| User simulator setting | Early stops |
+|---|---|
+| `gemini-3.5-flash-lite`, as configured | 2 of 4 |
+| `gemini-3.5-flash-lite`, `reasoning_effort: medium` | 0 of 4 (483 to 735 thinking tokens) |
+| `gemini-3.5-flash-lite`, `reasoning_effort: high` | 0 of 4 (408 to 655 thinking tokens) |
+| `gemini-3.1-flash-lite`, as configured | 0 of 4 (identical replies each time) |
+
+## Rerun with thinking on for the user simulator (Nov 26, 2026, run `smoke-gemma-2`)
+
+Same 3 tasks and agent. User simulator `gemini/gemini-3.5-flash-lite` with `reasoning_effort: medium`. Started with `--allow-dirty` (only docs were uncommitted; code at f4360e8).
+
+| Task | Reward | Minutes | Agent calls | Agent prompt tokens | Cached | Largest request | User calls | User thinking tokens |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 1 | 21.8 | 9 | 58,364 | 22,155 | 8,902 | 5 | 2,319 |
+| 1 | 1 | 18.2 | 8 | 51,044 | 18,112 | 8,812 | 5 | 2,029 |
+| 2 | 1 | 18.0 | 14 | 102,515 | 48,326 | 9,722 | 5 | 1,643 |
+
+- No early stops: every conversation ended after the agent made the expected change (`exchange_delivered_order_items` in tasks 0 and 1, `return_delivered_order_items` in task 2).
+- 3 of 3 finished, 0 infrastructure errors, 58 minutes in all.
+- API calls: 130, of which 84 needed a retry (busy and per-minute errors still counted together in this run; the runner now counts them apart).
+- Per conversation: about 70,600 Gemma prompt tokens (42% cached) and 10 agent calls; the largest request was 9,722 tokens, 61% of the 16,000 cap.
+- The three tasks share one customer and similar requests, so the scores say little about Gemma's quality. The smoke tests check the setup.
+
 ## Search for other free hosts (Nov 26, 2026)
 
 | Host | Model | Verdict | Why |

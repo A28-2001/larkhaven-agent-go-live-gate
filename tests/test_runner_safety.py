@@ -206,6 +206,30 @@ def test_gemini_input_too_long_stops_the_run():
         llm_patch.with_backoff(too_long, sleep=lambda s: None)()
 
 
+def test_busy_and_rate_limited_errors_are_counted_apart():
+    busy = litellm.ServiceUnavailableError(
+        message='GeminiException - {"error": {"code": 503, "message": "This model is currently experiencing '
+                'high demand.", "status": "UNAVAILABLE"}}',
+        llm_provider="gemini", model="gemma-4-31b-it",
+    )
+    per_minute = _rate_limit("Rate limit reached on tokens per minute (TPM): Limit 8000")
+    assert llm_patch.classify(busy) == "busy"
+    assert llm_patch.classify(per_minute) == "rate_limited"
+
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise busy
+        if len(calls) == 2:
+            raise per_minute
+        return "ok"
+
+    assert llm_patch.with_backoff(flaky, sleep=lambda s: None)() == "ok"
+    assert llm_patch.STATS["api_error_busy"] == 1 and llm_patch.STATS["api_error_rate_limited"] == 1
+
+
 def test_groq_retry_hint_with_minutes():
     exc = _rate_limit("Rate limit reached on tokens per minute (TPM). Please try again in 1m26.4s.")
     assert llm_patch.retry_hint_seconds(exc) == pytest.approx(86.4)
@@ -323,3 +347,29 @@ def test_ledger_appends_with_header(tmp_path):
     with path.open() as f:
         rows = list(csv.DictReader(f))
     assert [r["run_id"] for r in rows] == ["a", "b"]
+
+
+# ----------------------------------------------------------------- plan estimates from history
+
+
+def test_plan_uses_the_latest_run_and_counts_cached_tokens(tmp_path, monkeypatch):
+    from gate import runner
+
+    path = tmp_path / "ledger.csv"
+    common = {"agent_model": "gemini/gemma-4-31b-it", "user_model": "gemini/gemini-3.5-flash-lite"}
+    ledger.append_ledger(path, {**common, "run_id": "old", "conversations_done": 3, "agent_calls": 18,
+                                "agent_prompt_tokens": 90_000, "agent_cached_tokens": 30_000})
+    ledger.append_ledger(path, {**common, "run_id": "new", "conversations_done": 3, "agent_calls": 30,
+                                "agent_prompt_tokens": 210_000, "agent_cached_tokens": 90_000,
+                                "agent_completion_tokens": 9_000, "agent_max_prompt_tokens": 9_700})
+    monkeypatch.setattr(runner, "LEDGER_PATH", path)
+    spec = runner.RunSpec(run_id="t", purpose="t", split="train", num_tasks=1,
+                          agent={"model": common["agent_model"]}, user={"model": common["user_model"]})
+
+    got = runner.history_per_conversation("agent", spec, {"tpm_counts": "input"})
+    assert got["run_id"] == "new" and got["tokens_per_conv"] == 70_000 and got["calls_per_conv"] == 10
+    assert got["max_request"] == 9_700
+    # Groq-style limits: cached input does not count, output does.
+    groq = runner.history_per_conversation(
+        "agent", spec, {"tpm_counts": "total", "cached_tokens_count_toward_limits": False})
+    assert groq["tokens_per_conv"] == (210_000 - 90_000 + 9_000) / 3

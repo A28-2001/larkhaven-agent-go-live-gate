@@ -12,6 +12,7 @@ models:
 
   gemini/gemma-4-31b-it:
     provider: gemini
+    tpm_counts: input   # the dashboard's TPM is input tokens per minute
     roles: [agent]
     license: Apache-2.0
     rpm: 30
@@ -24,6 +25,7 @@ models:
 
   gemini/gemma-4-26b-a4b-it:
     provider: gemini
+    tpm_counts: input   # the dashboard's TPM is input tokens per minute
     roles: [agent]   # fallback 1: same API, smaller mixture-of-experts model, its own per-model limits
     license: Apache-2.0
     rpm: 30
@@ -36,7 +38,8 @@ models:
 
   gemini/gemini-3.5-flash-lite:
     provider: gemini
-    roles: [user]   # 500 requests a day is the binding limit: about 70 conversations a day
+    tpm_counts: input   # the dashboard's TPM is input tokens per minute
+    roles: [user]   # 500 requests a day: about 100 conversations a day at 5 customer calls each (smoke-gemma-2)
     rpm: 15
     rpd: 500
     tpm: 250000
@@ -46,6 +49,7 @@ models:
 
   groq/openai/gpt-oss-20b:
     provider: groq
+    tpm_counts: total
     roles: [judge]   # different model family from the Gemma agent (SPEC.md section 3)
     rpm: null   # TODO: read from the Groq console
     rpd: null
@@ -56,6 +60,7 @@ models:
 
   groq/openai/gpt-oss-120b:
     provider: groq
+    tpm_counts: total
     roles: []   # ruled out as the agent on Nov 23, 2026: an 8,064-token request hit the 8,000 tokens/min cap
     rpm: 30
     rpd: 1000

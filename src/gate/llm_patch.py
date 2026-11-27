@@ -38,6 +38,8 @@ AUTH_MARKERS = ("invalid api key", "invalid_api_key", "incorrect api key", "auth
 # Gemini returns "limit: 0" when the project has no free quota for that model at all.
 NO_FREE_QUOTA = re.compile(r"limit: 0\b")
 STOP_KINDS = ("auth", "no_free_quota", "daily_cap", "too_large")
+# A 429 that means the provider is overloaded, not that we went over our own limit.
+BUSY_MARKERS = ("high demand", "overloaded", "capacity")
 
 _RETRY_HINTS = (
     re.compile(r"retrydelay['\"]?\s*:\s*['\"](\d+(?:\.\d+)?)s"),         # Gemini RetryInfo
@@ -65,7 +67,13 @@ class QuotaStop(_non_retryable_base()):
 
 
 def classify(exc: Exception) -> str:
-    """Return 'auth', 'no_free_quota', 'daily_cap', 'too_large', 'retryable' or 'fatal'."""
+    """Return the error kind.
+
+    Stops the run: 'auth', 'no_free_quota', 'daily_cap', 'too_large'.
+    Retried: 'busy' (the provider is overloaded, e.g. Gemini 503 "high demand"),
+    'rate_limited' (our own per-minute limit), 'retryable' (connection errors, timeouts).
+    Raised at once: 'fatal'.
+    """
     import litellm
 
     msg = str(exc).lower()
@@ -77,14 +85,11 @@ def classify(exc: Exception) -> str:
         return "daily_cap"
     if any(m in msg for m in TOO_LARGE_MARKERS):
         return "too_large"
-    retryable = (
-        litellm.RateLimitError,
-        litellm.ServiceUnavailableError,
-        litellm.APIConnectionError,
-        litellm.Timeout,
-        litellm.InternalServerError,
-    )
-    if isinstance(exc, retryable):
+    if isinstance(exc, (litellm.ServiceUnavailableError, litellm.InternalServerError)):
+        return "busy"
+    if isinstance(exc, litellm.RateLimitError):
+        return "busy" if any(m in msg for m in BUSY_MARKERS) else "rate_limited"
+    if isinstance(exc, (litellm.APIConnectionError, litellm.Timeout)):
         return "retryable"
     return "fatal"
 
