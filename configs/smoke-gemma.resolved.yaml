@@ -1,0 +1,35 @@
+run_id: smoke-gemma
+purpose: smoke test for the Gemma 4 routing (SPEC.md section 9)
+created_utc: '2026-11-27T00:00:20+00:00'
+git_commit: f4360e863eb2840b76e4b8e87204f64cc75b8350
+git_dirty: false
+tau2_commit: 768f3d8fe8528b4f32a5096f9ed008ae50f48ead
+domain: retail
+split: train
+task_ids:
+- '0'
+- '1'
+- '2'
+trials: 1
+seed: 300
+agent:
+  model: gemini/gemma-4-31b-it
+  args:
+    temperature: 0.0
+  provider: gemini
+user:
+  model: gemini/gemini-3.5-flash-lite
+  args:
+    temperature: 0.0
+  provider: gemini
+temperature:
+  agent: 0.0
+  user: 0.0
+max_steps: 200
+max_errors: 10
+max_concurrency: 1
+policy_file: tau2/data/tau2/domains/retail/policy.md
+policy_sha256: 2c9652afbce57d6e087768d37cda64d31c53d50b3e3225cfdb791bac66466467
+evaluation: tau2 env evaluation type (database end state only)
+communicate_scorer: substring (no LLM)
+patches: 'gate.llm_patch: backoff, quota stop, cached-token usage'

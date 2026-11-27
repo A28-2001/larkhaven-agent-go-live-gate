@@ -1,0 +1,4 @@
+run_id,task_id,trial,reward,termination_reason,infra_error,duration_s,n_messages,agent_calls,agent_prompt_tokens,agent_cached_tokens,agent_completion_tokens,agent_reasoning_tokens,agent_max_prompt_tokens,user_calls,user_prompt_tokens,user_cached_tokens,user_completion_tokens
+smoke-gemma-2,0,0,1.0,user_stop,False,1310.0,20,9,58364,22155,2884,2147,8902,5,5782,0,2581
+smoke-gemma-2,1,0,1.0,user_stop,False,1091.6,19,8,51044,18112,2639,2025,8812,5,5677,0,2317
+smoke-gemma-2,2,0,1.0,user_stop,False,1082.4,30,14,102515,48326,2164,1611,9722,5,3900,0,1751
