@@ -239,6 +239,16 @@ def test_fit_math_uses_the_tightest_limit():
     assert fit["warnings"] == [] and fit["missing"] == []
 
 
+def test_fit_warns_when_the_largest_request_is_near_the_cap():
+    # Gemma 4 31B: 10,575 published tokens x 1.43 tokenizer ratio, against a 16,000 cap.
+    fit = fit_to_limits(205, 57_118 * 1.43, 12, 10_575 * 1.43, {"rpm": 30, "tpm": 16_000, "rpd": 14_400})
+    assert len(fit["warnings"]) == 1 and "within 10%" in fit["warnings"][0]
+
+
+def test_user_simulator_model_is_on_the_free_list():
+    check_free(["gemini/gemini-3.5-flash-lite"])
+
+
 def test_fit_reports_unknown_limits():
     fit = fit_to_limits(3, 57_118, 12, 10_575, {})
     assert fit["minutes_per_conv"] is None and fit["missing"] == ["rpm", "tpm", "rpd"]

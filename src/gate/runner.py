@@ -51,8 +51,11 @@ PUBLISHED = {
     "agent": {"tokens_per_conv": 57_118, "calls_per_conv": 12, "max_request": 10_575},
     "user": {"tokens_per_conv": 5_780, "calls_per_conv": 7, "max_request": 3_071},
 }
-# Our models use other tokenizers, so allow this much headroom on the largest request.
-REQUEST_HEADROOM = 1.3
+# Our models use other tokenizers. The published numbers are scaled by the model's measured
+# `tokenizer_ratio` in configs/free_models.yaml, or by this default when it is not measured yet.
+DEFAULT_TOKENIZER_RATIO = 1.3
+# Warn when the largest expected request comes this close to a per-minute token cap.
+NEAR_CAP = 0.9
 
 
 class ModelSpec(BaseModel):
@@ -266,10 +269,15 @@ def fit_to_limits(todo: int, tokens_per_conv: float, calls_per_conv: float,
                            1440 / minutes_per_conv if minutes_per_conv else None) if x is not None]
     conv_per_day = min(per_day) if per_day else None
     warnings = []
-    if tpm and max_request * REQUEST_HEADROOM > tpm:
+    if tpm and max_request > tpm:
         warnings.append(
-            f"largest request (~{max_request * REQUEST_HEADROOM:,.0f} tokens with headroom) is over the "
-            f"{tpm:,} tokens-per-minute cap; such requests can never pass (as on Groq)"
+            f"largest expected request (~{max_request:,.0f} tokens) is over the {tpm:,} tokens-per-minute "
+            "cap; such requests can never pass (as on Groq)"
+        )
+    elif tpm and max_request > NEAR_CAP * tpm:
+        warnings.append(
+            f"largest expected request (~{max_request:,.0f} tokens) is within {1 - NEAR_CAP:.0%} of the "
+            f"{tpm:,} tokens-per-minute cap; a long conversation could go over it"
         )
     missing = [k for k, v in (("rpm", rpm), ("tpm", tpm), ("rpd", rpd)) if not v]
     return {
@@ -293,15 +301,23 @@ def print_plan(spec: RunSpec, task_ids: list[str], done: int) -> None:
     print(f"  user:  {spec.user.model} {spec.user.args}")
     print(f"  concurrency={spec.max_concurrency} max_steps={spec.max_steps} seed={spec.seed}")
     for role, m in (("agent", spec.agent), ("user", spec.user)):
+        limits = free.get(m.model) or {}
+        ratio = limits.get("tokenizer_ratio") or DEFAULT_TOKENIZER_RATIO
+        published = {
+            "tokens_per_conv": PUBLISHED[role]["tokens_per_conv"] * ratio,
+            "calls_per_conv": PUBLISHED[role]["calls_per_conv"],
+            "max_request": PUBLISHED[role]["max_request"] * ratio,
+        }
         measured = history_per_conversation(role, m.model)
-        est = {**PUBLISHED[role], **(measured or {})}
-        label = "measured in earlier runs" if measured else "tau2's published gpt-4.1 run, not this model"
+        est = {**published, **(measured or {})}
+        source = "measured" if limits.get("tokenizer_ratio") else "assumed"
+        label = ("measured in earlier runs" if measured
+                 else f"tau2's published gpt-4.1 run x {ratio} tokenizer ratio ({source}), not this model")
         total_calls = todo * est["calls_per_conv"]
         total_tokens = todo * est["tokens_per_conv"]
         print(f"  {role}: ~{est['calls_per_conv']:.0f} calls and ~{est['tokens_per_conv']:,.0f} tokens per "
               f"conversation ({label}); this run ~{total_calls:,.0f} calls, ~{total_tokens:,.0f} tokens")
-        fit = fit_to_limits(todo, est["tokens_per_conv"], est["calls_per_conv"], est["max_request"],
-                            free.get(m.model) or {})
+        fit = fit_to_limits(todo, est["tokens_per_conv"], est["calls_per_conv"], est["max_request"], limits)
         if fit["minutes_per_conv"] is not None:
             print(f"    free limits allow ~{fit['minutes_per_conv']:.1f} min per conversation, "
                   f"~{fit['conv_per_day']:.0f} conversations a day, ~{fit['days']:.1f} day(s) for this run")

@@ -44,7 +44,7 @@ Read this whole file before writing any code. When something here conflicts with
 | Role | Primary | Fallbacks, in order | Notes |
 |---|---|---|---|
 | Agent under test | `gemini/gemma-4-31b-it` (Gemma 4 31B, Apache 2.0, Gemini API free tier, no billing account) | 1. `gemini/gemma-4-26b-a4b-it` (same API, its own limits). 2. gpt-oss-120b on Cloudflare Workers AI's free daily allowance (about 5 conversations a day; tool calling not confirmed). 3. Gemini Flash-Lite (last resort). | Chosen Nov 26, 2026, after Groq, NVIDIA and Mistral failed (section 16). Native function calling on the Gemini API. Switch to the next fallback only if the smoke test shows fewer than [N, suggested 5] conversations a day within the free limits, or an API error rate above 5%. Fallback 3 breaks the self-hosting framing in section 11. |
-| User simulator (fake customer) | Gemini Flash-Lite on the Gemini API free tier `[exact ID TODO, from the live model list]` | Another current Gemini Flash or Flash-Lite ID | Same provider as the agent (one provider per run), with its own per-model limits. Avoid any ID listed for shutdown. Not local: the laptop has 8GB RAM. May be weaker than tau2's default simulator (gpt-4.1), so expect some simulator-caused failures. Groq gpt-oss-20b was dropped: it twice sent malformed replies in the Nov 23 smoke test. |
+| User simulator (fake customer) | `gemini/gemini-3.5-flash-lite` (Gemini API free tier) | `gemini/gemini-3.1-flash-lite` (same limits) | Same provider as the agent (one provider per run), with its own per-model limits. Its 500 requests a day allow about 70 conversations a day. Avoid any ID listed for shutdown. Not local: the laptop has 8GB RAM. May be weaker than tau2's default simulator (gpt-4.1), so expect some simulator-caused failures. Groq gpt-oss-20b was dropped: it twice sent malformed replies in the Nov 23 smoke test. |
 | Judge | Groq `openai/gpt-oss-20b` (Groq free tier) [Aakash to confirm] | Gemini Flash (same Google family as the agent; say so in the memo if used) | Must be a different model family from the agent. Gemma and Gemini are both Google models, so the judge moves to Groq gpt-oss-20b, as this rule already planned for a Gemini agent. Groq caps a request at 8K tokens a minute, so the judge may get one transcript per call, not a batch. Measure transcript sizes before the judge phase. Also used for tau2's NL assertions and the `tau2 review` comparison. |
 
 Model rules:
@@ -245,7 +245,7 @@ Task success with a task-level bootstrap 95% CI (Wilson shown for reference); pa
 
 Total before stretch: about 205 conversations.
 
-Quota math (from tau2's published gpt-4.1 retail run, confirm in the smoke test): about 12 agent calls and 57K agent prompt tokens per conversation, and the largest single request is about 10.6K tokens. The ~205 conversations need about 2,500 agent calls and 11.7M agent tokens, plus about 1,400 user-simulator calls and 1.2M tokens. Gemma 4's free-tier limits: [TODO, from the AI Studio dashboard]. The runner's dry run prints how a run fits the limits in `configs/free_models.yaml`.
+Quota math (from tau2's published gpt-4.1 retail run, confirm in the smoke test): about 12 agent calls and 57K agent prompt tokens per conversation, and the largest single request is about 10.6K tokens. The ~205 conversations need about 2,500 agent calls and 11.7M agent tokens, plus about 1,400 user-simulator calls and 1.2M tokens. Free-tier limits (AI Studio dashboard, Nov 26, 2026): Gemma 4 31B 30 requests/min, 16,000 input tokens/min, 14,400 requests/day; Gemini 3.5 Flash Lite 15 requests/min, 250,000 tokens/min, 500 requests/day. Gemma's tokenizer counts about 1.43 times OpenAI's tokens, so a conversation is about 82K Gemma tokens and the largest request about 15K, close to the 16K cap. That means at least 5 minutes per conversation, and the user simulator's 500 requests a day allow about 70 conversations a day, so the ~205 conversations need at least 3 days of runs. The runner's dry run prints how a run fits the limits in `configs/free_models.yaml`.
 
 Fixes may change the agent's system prompt, tool-use instructions or guard rules. They may not change the tasks, the policy edits or the scoring. Freeze with tag `v2` before the final run.
 
@@ -333,6 +333,7 @@ If time gets short, protect this order: smoke test, `prereg` tag, v1 and v1 base
 | A tau2 default points at a paid model | Runner refuses to start unless every model ID is on the free list. |
 | Free quotas lower than expected | Pre-registered fallback: final run as 40 x 1, trial 2 dated later. No deadline, so slower runs are acceptable. |
 | Overnight crash burns a quota day | Resumable runner, per-conversation checkpoints, 2-task dry run before launches, check each morning. |
+| The free Gemma 4 endpoint is busy (503 "high demand") | Patient retries in the runner. Measure the error rate in the smoke test, and decide with the section 3 switch rule. |
 | Low judge agreement | Database check and said-vs-did stay the gate; judge reported as secondary with its kappa. |
 | Simulator drives failures (Gemini Flash-Lite may be weaker than tau2's default, gpt-4.1) | Simulator audit; pre-registered exclusion rule; reported separately. |
 | Said-vs-did finds very few cases | Describe the failure type on all runs; report counts next to rates; the 2x2 still shows the result. |
@@ -385,8 +386,8 @@ Checked against tau2-bench commit `768f3d8` (Nov 20, 2026) and provider docs on 
 - Real token use per conversation. The 100K uncached and 10K to 20K cached figures are estimates. *tau2's published gpt-4.1 run gives about 57K agent prompt tokens per conversation (section 9). Confirm with Gemma 4 in the smoke test.*
 - NVIDIA build.nvidia.com limits and terms for gpt-oss-120b (forum posts say about 40 requests/min). *Resolved: ruled out (see below).*
 - Mistral free plan monthly cap, and which open-weight models it includes. *Resolved: ruled out (see below).*
-- Gemini free-tier requests per day for Flash and Flash-Lite (public reports conflict). *Still open. Google now shows free-tier limits only in the AI Studio dashboard.*
-- Gemma 4 free-tier limits, and whether its tool calls work through LiteLLM and tau2. *Added Nov 26, 2026.*
+- Gemini free-tier requests per day for Flash and Flash-Lite (public reports conflict). *Resolved Nov 26: Gemini Flash models allow 20 a day and Gemini 3.x Flash-Lite 500 a day (AI Studio dashboard).*
+- Gemma 4 free-tier limits, and whether its tool calls work through LiteLLM and tau2. *Added Nov 26, 2026. Tested the same day: tool calls work over two turns, and the limits are in section 9. The free endpoint was very busy: 16 of 19 test calls got 503 "high demand".*
 
 **Routing change (Nov 26, 2026, approved by Aakash)**
 

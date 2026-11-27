@@ -5,30 +5,44 @@
 # Routing changed Nov 26, 2026 (SPEC.md section 16): agent and user simulator on the Gemini API.
 
 models:
+  # Limits below are from Aakash's AI Studio rate-limit page (free tier, Default Gemini Project),
+  # read on Nov 26, 2026. Google does not publish them. tpm counts input tokens only. No daily
+  # token cap is shown. tokenizer_ratio = this model's prompt tokens / OpenAI's count for the same
+  # prompt, measured on tau2's retail turn-1 prompt (4,808 vs 3,365).
+
   gemini/gemma-4-31b-it:
     provider: gemini
     roles: [agent]
     license: Apache-2.0
-    rpm: null   # TODO: read from the AI Studio rate-limit page (Google no longer publishes them)
-    rpd: null
-    tpm: null
+    rpm: 30
+    rpd: 14400
+    tpm: 16000
     tpd: null
-    checked: null
-    source: https://aistudio.google.com/docs/rate-limits
+    tokenizer_ratio: 1.43
+    checked: 2026-11-26
+    source: https://aistudio.google.com/rate-limit
 
   gemini/gemma-4-26b-a4b-it:
     provider: gemini
     roles: [agent]   # fallback 1: same API, smaller mixture-of-experts model, its own per-model limits
     license: Apache-2.0
-    rpm: null   # TODO: read from the AI Studio rate-limit page
-    rpd: null
-    tpm: null
+    rpm: 30
+    rpd: 14400
+    tpm: 16000
     tpd: null
-    checked: null
-    source: https://aistudio.google.com/docs/rate-limits
+    tokenizer_ratio: null   # not measured: every test call on Nov 26 got 503 "high demand"
+    checked: 2026-11-26
+    source: https://aistudio.google.com/rate-limit
 
-  # TODO: add the Gemini Flash-Lite model for the user simulator, with its exact ID from the
-  # live model list for the project's key. Do not guess IDs. Avoid any ID listed for shutdown.
+  gemini/gemini-3.5-flash-lite:
+    provider: gemini
+    roles: [user]   # 500 requests a day is the binding limit: about 70 conversations a day
+    rpm: 15
+    rpd: 500
+    tpm: 250000
+    tpd: null
+    checked: 2026-11-26
+    source: https://aistudio.google.com/rate-limit
 
   groq/openai/gpt-oss-20b:
     provider: groq

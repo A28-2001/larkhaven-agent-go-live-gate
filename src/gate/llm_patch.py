@@ -106,11 +106,14 @@ def retry_hint_seconds(exc: Exception) -> Optional[float]:
 
 def with_backoff(
     fn: Callable[..., Any],
-    max_attempts: int = 8,
+    max_attempts: int = 12,
     base_seconds: float = 2.0,
-    cap_seconds: float = 90.0,
+    cap_seconds: float = 120.0,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Callable[..., Any]:
+    # Patient by design: on Nov 26, 2026, Gemma 4 on the Gemini free tier answered most calls with
+    # 503 "high demand" and needed waits of about a minute. If one call gives up, tau2 restarts the
+    # whole conversation, which costs far more than waiting. 12 attempts wait up to about 7 to 14 min.
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         if QUOTA_STOP.is_set():
             raise QuotaStop(STOP_REASON.get("reason", "quota stop"))

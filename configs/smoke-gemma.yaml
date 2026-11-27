@@ -1,0 +1,14 @@
+run_id: smoke-gemma
+purpose: smoke test for the Gemma 4 routing (SPEC.md section 9)
+split: train
+num_tasks: 3
+trials: 1
+seed: 300
+# Thinking is left at the provider default (on for Gemma 4; about 50 to 80 reasoning tokens a call in tests).
+agent: {model: gemini/gemma-4-31b-it, args: {temperature: 0.0}}
+user: {model: gemini/gemini-3.5-flash-lite, args: {temperature: 0.0}}
+max_concurrency: 1
+max_steps: 200
+max_errors: 10
+max_retries: 2
+retry_delay: 30

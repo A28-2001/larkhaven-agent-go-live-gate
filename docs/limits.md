@@ -6,12 +6,12 @@ The most reliable source for your own account is the provider console and the ra
 
 | Model | Role | Requests/min | Requests/day | Tokens/min | Tokens/day | Source | Status |
 |---|---|---|---|---|---|---|---|
-| `gemini/gemma-4-31b-it` (Gemma 4 31B, Apache 2.0) | agent (from Nov 26, 2026) | [TODO] | [TODO] | [TODO] | [TODO] | AI Studio rate-limit page | Not checked. Google shows free-tier limits only in the dashboard |
-| `gemini/gemma-4-26b-a4b-it` (Gemma 4 26B A4B, Apache 2.0) | agent fallback 1 | [TODO] | [TODO] | [TODO] | [TODO] | AI Studio rate-limit page | Not checked |
+| `gemini/gemma-4-31b-it` (Gemma 4 31B, Apache 2.0) | agent (from Nov 26, 2026) | 30 | 14,400 | 16,000 (input) | none shown | AI Studio rate-limit page, Aakash's project | Dashboard, Nov 26, 2026. Google does not publish these |
+| `gemini/gemma-4-26b-a4b-it` (Gemma 4 26B A4B, Apache 2.0) | agent fallback 1 | 30 | 14,400 | 16,000 (input) | none shown | AI Studio rate-limit page, Aakash's project | Dashboard, Nov 26, 2026 |
 | `groq/openai/gpt-oss-120b` | ruled out as agent | 30 | 1,000 | 8,000 | 200,000 | [Groq rate limits](https://console.groq.com/docs/rate-limits) | Official docs. Ruled out, see smoke test below |
 | `groq/openai/gpt-oss-20b` | judge (proposed, different family from the agent) | [TODO] | [TODO] | [TODO] | [TODO] | Groq console | Not checked |
-| Gemini Flash `[exact ID TODO]` | judge fallback (same Google family as the agent) | [TODO] | [TODO] | [TODO] | [TODO] | Google AI Studio | Public reports conflict |
-| Gemini Flash-Lite `[exact ID TODO]` | user simulator, agent last resort | [TODO] | [TODO] | [TODO] | [TODO] | Google AI Studio | Public reports conflict |
+| Gemini Flash (`gemini-3.8-flash`, `-3.6-`, `-3-`, `gemini-2.5-flash`) | judge fallback (same Google family as the agent) | 5 | 20 | 250,000 | none shown | AI Studio rate-limit page, Aakash's project | Dashboard, Nov 26, 2026. 20 a day is too few for batch judging |
+| `gemini/gemini-3.5-flash-lite` | user simulator, agent last resort | 15 | 500 | 250,000 | none shown | AI Studio rate-limit page, Aakash's project | Dashboard, Nov 26, 2026. Same limits for `gemini-3.1-flash-lite`; `gemini-2.5-flash-lite` allows only 20 a day |
 | `nvidia_nim/openai/gpt-oss-120b` | ruled out (trial terms) | about 40 | [TODO] | [TODO] | [TODO] | [NVIDIA](https://build.nvidia.com/openai/gpt-oss-120b) | Forum reports only. See Trial Terms below |
 | `mistral/mistral-small-2603` (Mistral Small 4, Apache 2.0) | ruled out (no free API, see below) | 60 (1 per second) | none shown | 20,000 | none shown | Mistral Limits page, Aakash's account | Account page, Nov 23, 2026 |
 | `mistral/mistral-large-2512` (Mistral Large 3, Apache 2.0, deprecated, retires Apr 30, 2027) | ruled out | 60 (1 per second) | none shown | 250,000 | none shown | Mistral Limits page, Aakash's account | Listed on the Limits page, but the API returns 403 "This model is not available in your subscription tier" and `/v1/models` does not list it (Nov 23, 2026) |
@@ -31,6 +31,15 @@ From tau2's own published retail run (`tau2/data/tau2/results/final/gpt-4.1-2025
 - Mean agent prompt tokens per conversation: 57,118. User simulator: 5,779.
 - For the plan's ~205 conversations: about 11.7M agent prompt tokens and about 2,500 agent calls.
 - So a host needs a per-request or per-minute token cap of at least about 14,000 (room for a different tokenizer), and enough daily throughput to finish in a few weeks.
+
+## Gemma 4 test calls (Nov 26, 2026)
+
+Run with tau2's real retail agent prompt (system prompt, policy and all 16 tools), through LiteLLM and the runner's backoff:
+- Tool calling works. Turn 1: `find_user_id_by_name_zip(first_name="Yusuf", last_name="Rossi", zip="19122")`. tau2's database returned `yusuf_rossi_9620`. Turn 2, after the tool result: `get_user_details(user_id="yusuf_rossi_9620")`.
+- Tokenizer: the turn-1 prompt is 4,808 tokens for Gemma and 3,365 by OpenAI's count, a ratio of 1.43. Applied to tau2's published run: about 82K Gemma tokens per conversation, and the largest request about 15,100 tokens against the 16,000-a-minute cap.
+- Thinking is on by default: 53 to 79 reasoning tokens per call.
+- The free endpoint was very busy. Gemma 4 31B: 11 of 14 calls got 503 "This model is currently experiencing high demand"; 3 of 4 turns got through after retries. Gemma 4 26B: 5 of 5 calls got 503. Gemini 3.5 Flash Lite: 1 of 1 call fine, 0.5 seconds.
+- The runner now retries up to 12 times with waits capped at 2 minutes, so a busy spike does not restart a conversation.
 
 ## Search for other free hosts (Nov 26, 2026)
 
