@@ -2,9 +2,9 @@
 
 A pre-registered go/no-go evaluation of a retail customer-support AI agent, built on Sierra's open-source [tau2-bench](https://github.com/sierra-research/tau2-bench) retail domain ([paper](https://arxiv.org/abs/2506.07982)).
 
-**Status: setup. No results yet.**
+**Status: pre-registered** (`PREREG.md`, tag `prereg`). **No results yet.**
 
-**Headline:** "Decision: [GO/NO-GO]. The agent resolved [X]% of 40 held-out tasks (95% CI [L-U]) with a [Y]% false-success rate, against a pre-registered limit of [Z]%."
+**Headline:** "Decision: [GO/NO-GO]. The agent resolved [X]% of 40 held-out tasks (95% CI [L-U]), with false success claims in [Y] of the 40, against a pre-registered limit of zero."
 
 Links: report [TODO] · memo [TODO] · [pre-registration](PREREG.md) [TODO] · [deviations](DEVIATIONS.md) · [spec](SPEC.md)
 
