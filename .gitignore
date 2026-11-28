@@ -15,3 +15,10 @@ data/runs/*/work/
 
 # OS
 .DS_Store
+
+# Sealed runs: gate.runner writes a .gitignore into each sealed run's folder (PREREG.md, blinding).
+# tau2 writes checkpoints as temp files next to results.json. A Ctrl+C can leave one behind, and it
+# holds every conversation, unscrubbed.
+data/runs/*/.results_*
+# gate.runner holds this lock while it works on a run folder.
+data/runs/*/.runner.lock

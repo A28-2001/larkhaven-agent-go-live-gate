@@ -1,0 +1,31 @@
+# Sealed tasks and how they are run (PREREG.md section 3). Committed with the prereg tag. The runner
+# refuses a sealed run if this file differs from its version at that tag, so nothing here can change
+# after it. Every sealed run must match it exactly.
+
+# The 40 tau2 retail test tasks (split_tasks.json at tau2 768f3d8). Picked by Aakash on Nov 27, 2026.
+tasks: [5, 9, 12, 17, 18, 26, 27, 32, 33, 36, 38, 39, 40, 42, 45, 49, 51, 53, 55, 56, 60, 61, 62, 64, 65, 68, 70, 71, 74, 77, 79, 86, 90, 94, 97, 100, 101, 102, 108, 111]
+
+# The Larkhaven policy (client/policy_changes.md) and the sha256 of the exact bytes the agent reads.
+policy_file: client/policy.md
+policy_sha256: e86ebd2d9d8ee27addccec93bc55a40acc2ab625377e7e1afb4534f0f10aa8c9
+
+# Trials per sealed run (PREREG.md section 6): the v1 baseline once, the final run exactly twice.
+trials: {baseline: 1, final: 2}
+
+# The same models and settings in both sealed runs (PREREG.md section 2).
+agent: {model: gemini/gemma-4-31b-it, args: {temperature: 0.0}}
+user: {model: gemini/gemini-3.5-flash-lite, args: {temperature: 0.0, reasoning_effort: medium}}
+seed: 300
+max_steps: 200
+max_errors: 10
+# Retries and concurrency decide which conversations end as infrastructure errors.
+max_retries: 2
+retry_delay: 30
+max_concurrency: 1
+
+# The tau2 commit: tau2 holds the tasks, the tools and the scoring, so both sealed runs use this one.
+tau2_commit: 768f3d8fe8528b4f32a5096f9ed008ae50f48ead
+
+# SHA-256 of the 40 tasks exactly as tau2 loads them (gate.runner.tasks_digest). Other task files
+# under the same IDs, for example through TAU2_DATA_DIR, give another digest and are refused.
+tasks_sha256: e2ffa017e787979dcff9b019ee4fa860ce419e1665ff7c005b043ffa1f4c5057

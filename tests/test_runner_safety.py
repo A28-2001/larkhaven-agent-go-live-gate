@@ -127,12 +127,20 @@ def test_quota_stop_is_tau2_non_retryable():
     assert issubclass(llm_patch.QuotaStop, NonRetryableError)
 
 
-def test_request_too_large_stops_the_run():
+def test_request_too_large_fails_only_its_conversation():
+    # It can never pass, so it is not retried. It must not stop the run either: a stop would replay
+    # the same conversation on every resume, and the run would never finish.
+    calls = []
+
     def too_big():
+        calls.append(1)
         raise _rate_limit("Request too large for model on tokens per minute (TPM): Limit 8000, Requested 9500")
 
-    with pytest.raises(llm_patch.QuotaStop, match="too_large"):
+    with pytest.raises(litellm.RateLimitError):
         llm_patch.with_backoff(too_big, sleep=lambda s: None)()
+    assert len(calls) == 1
+    assert not llm_patch.QUOTA_STOP.is_set()
+    assert llm_patch.STATS["api_error_too_large"] == 1
 
 
 def test_bad_api_key_stops_the_run_without_retries():
@@ -193,7 +201,7 @@ def test_gemini_bad_key_stops_the_run():
         llm_patch.with_backoff(bad_key, sleep=lambda s: None)()
 
 
-def test_gemini_input_too_long_stops_the_run():
+def test_gemini_input_too_long_fails_only_its_conversation():
     def too_long():
         raise litellm.BadRequestError(
             message="GeminiException - The input token count (300000) exceeds the maximum number of tokens "
@@ -202,8 +210,9 @@ def test_gemini_input_too_long_stops_the_run():
             llm_provider="gemini",
         )
 
-    with pytest.raises(llm_patch.QuotaStop, match="too_large"):
+    with pytest.raises(litellm.BadRequestError):
         llm_patch.with_backoff(too_long, sleep=lambda s: None)()
+    assert not llm_patch.QUOTA_STOP.is_set()
 
 
 def test_busy_and_rate_limited_errors_are_counted_apart():
@@ -325,6 +334,99 @@ def test_scrub_removes_local_paths_and_account_ids():
     out = ledger.scrub(text)
     assert str(Path.home()) not in out and "org_01abcdef2345gh" not in out
     assert '"<repo>/src/gate/llm_patch.py"' in out and "org_[redacted]" in out
+
+
+def test_scrub_removes_api_keys(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "FAKEKEYvalue0001")
+    groq, google = "gsk_" + "a" * 30, "AIza" + "b" * 35
+    text = ("GET https://generativelanguage.googleapis.com/v1beta/models/m:generateContent?key=FAKEKEYvalue0001"
+            f"&alt=sse; 'x-goog-api-key': 'c3RpbGwgYSBrZXk'; Authorization: Bearer {groq}; key {google}; "
+            "a bare FAKEKEYvalue0001")
+    out = ledger.scrub(text)
+    for secret in ("FAKEKEYvalue0001", "c3RpbGwgYSBrZXk", groq, google):
+        assert secret not in out
+    assert "?key=[redacted]&alt=sse" in out
+
+
+def test_scrub_removes_google_project_numbers_and_other_local_paths():
+    text = ('used in project 987654321098 before; "consumer": "projects/987654321098"; '
+            '{\\"containerInfo\\": \\"987654321098\\"}; consumer project_number:987654321098; '
+            "?project=987654321098; /Users/someone/x.py /private/tmp/abc/d /var/folders/xy/T/z")
+    out = ledger.scrub(text)
+    assert "987654321098" not in out and "/Users/" not in out and "/private/" not in out and "/var/folders" not in out
+    keep = "order #W2611340, item 9612497925, $1234.56, user mia_garcia_4516"
+    assert ledger.scrub(keep) == keep  # conversation content is left alone
+
+
+def test_a_failed_gemini_call_never_puts_the_key_in_a_run_file(tmp_path, monkeypatch):
+    """LiteLLM sends the Gemini key in the URL, and tau2 saves a failed call's traceback (critique round 4)."""
+    import httpx
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from tau2.runner.progress import run_with_retry
+
+    fake, project = "FAKEKEY0000test0000", "987654321098"
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)  # the URL pattern alone must catch it
+    body = json.dumps({"error": {"code": 403, "status": "PERMISSION_DENIED", "message": (
+        f"Generative Language API has not been used in project {project} before or it is disabled."),
+        "details": [{"metadata": {"consumer": f"projects/{project}", "containerInfo": project,
+                                  "activationUrl": f"https://console.developers.google.com/apis?project={project}"}}]}})
+    busy = httpx.MockTransport(lambda request: httpx.Response(403, text=body, request=request))
+    client = HTTPHandler(client=httpx.Client(transport=busy))
+    call = llm_patch.with_backoff(litellm.completion, max_attempts=2, sleep=lambda s: None)
+
+    def run_fn():
+        call(model="gemini/gemma-4-31b-it", messages=[{"role": "user", "content": "hi"}], api_key=fake,
+             client=client, num_retries=0)
+
+    sim = run_with_retry(run_fn, task=SimpleNamespace(id="5"), trial=0, seed=1, max_retries=0, retry_delay=0,
+                         console_display=False)
+    assert fake in sim.info["error_traceback"]  # what tau2 saves: the leak this test guards against
+    results = tmp_path / "results.json"
+    results.write_text(json.dumps({"simulations": [sim.model_dump(mode="json")], "tasks": [], "info": {}}))
+    ledger.write_run_outputs("t", results, tmp_path / "out")
+    text = gzip.decompress((tmp_path / "out" / "tasks" / "5.json.gz").read_bytes()).decode()
+    assert fake not in text and "key=[redacted]" in text
+    assert project not in text  # the Google Cloud project number is an account ID too
+    ledger.append_infra_log(results, tmp_path / "out")
+    assert project not in (tmp_path / "out" / ledger.INFRA_LOG).read_text()
+
+
+def test_every_failed_attempt_is_logged_with_its_time_and_no_key(tmp_path, monkeypatch):
+    from tau2.runner import batch
+    from tau2.utils.errors import NonRetryableError
+
+    from gate import runner
+
+    monkeypatch.setenv("GEMINI_API_KEY", "FAKEKEY-for-a-test-0001")
+    backup = tmp_path / "backup" / "v1-baseline"
+    runner.install_attempt_log(tmp_path, backup)
+    outcomes = iter([RuntimeError("503 from https://x.test/m:generateContent?key=FAKEKEY-for-a-test-0001"), None])
+
+    def flaky():
+        error = next(outcomes)
+        if error:
+            raise error
+        return SimpleNamespace(trial=None)
+
+    # tau2 retries the conversation inside the run and keeps only the success: the log keeps the failure.
+    batch.run_with_retry(flaky, task=SimpleNamespace(id="5"), trial=0, seed=1, max_retries=2, retry_delay=0,
+                         console_display=False)
+    lines = [json.loads(x) for x in (tmp_path / ledger.ATTEMPTS).read_text().splitlines()]
+    assert [(x["event"], x["attempt"]) for x in lines] == [("start", 1), ("fail", 1), ("start", 2)]
+    fail = lines[1]
+    assert (fail["task_id"], fail["trial"], fail["error_type"], fail["stop"]) == ("5", 0, "RuntimeError", False)
+    assert "FAKEKEY" not in fail["error"] and fail["utc"].startswith("20") and fail["invocation"]
+    assert (tmp_path / runner.STARTED_MARK).exists() and (backup / runner.STARTED_MARK).exists()
+
+    def quota():
+        raise NonRetryableError("daily_cap: test")
+
+    with pytest.raises(NonRetryableError):  # a quota stop is logged too, then stops the run as before
+        batch.run_with_retry(quota, task=SimpleNamespace(id="9"), trial=1, seed=1, max_retries=2, retry_delay=0,
+                             console_display=False)
+    last = json.loads((tmp_path / ledger.ATTEMPTS).read_text().splitlines()[-1])
+    assert (last["event"], last["task_id"], last["trial"], last["error_type"]) == ("fail", "9", 1, "NonRetryableError")
+    assert last["stop"] is True  # not a failure of the conversation: the 3-day close skips it
 
 
 def test_stale_task_files_are_removed(tmp_path):

@@ -5,10 +5,10 @@
    attempts. We set num_retries=0 in the run args and retry here instead. When the
    provider says how long to wait (Gemini "retryDelay", Groq "try again in"), we wait
    at least that long.
-2. Bad-key, no-free-quota, daily-cap and request-too-large errors stop the whole run
-   (tau2 NonRetryableError), so a spent quota does not burn through the remaining tasks.
-   Rerun the same command after the quota resets: tau2 skips finished conversations and
-   retries failed ones.
+2. Bad-key, no-free-quota and daily-cap errors stop the whole run (tau2 NonRetryableError),
+   so a spent quota does not burn through the remaining tasks. Rerun the same command after
+   the quota resets: tau2 skips finished conversations and retries failed ones. A request too
+   large for the free limits fails only its own conversation, as an infrastructure error.
 3. Token usage keeps cached and reasoning tokens and the provider's rate-limit headers.
    tau2's own get_response_usage keeps only prompt and completion tokens.
 """
@@ -37,7 +37,10 @@ AUTH_MARKERS = ("invalid api key", "invalid_api_key", "incorrect api key", "auth
                 "api key not valid", "api_key_invalid")
 # Gemini returns "limit: 0" when the project has no free quota for that model at all.
 NO_FREE_QUOTA = re.compile(r"limit: 0\b")
-STOP_KINDS = ("auth", "no_free_quota", "daily_cap", "too_large")
+# too_large is not here: a request over the free limits can never pass, but it fails only its own
+# conversation (tau2 retries it, then records an infrastructure error and goes on). Stopping the whole
+# run would replay the same conversation on every resume and never finish (PREREG.md section 4).
+STOP_KINDS = ("auth", "no_free_quota", "daily_cap")
 # A 429 that means the provider is overloaded, not that we went over our own limit.
 BUSY_MARKERS = ("high demand", "overloaded", "capacity")
 
@@ -69,7 +72,8 @@ class QuotaStop(_non_retryable_base()):
 def classify(exc: Exception) -> str:
     """Return the error kind.
 
-    Stops the run: 'auth', 'no_free_quota', 'daily_cap', 'too_large'.
+    Stops the run: 'auth', 'no_free_quota', 'daily_cap'.
+    Raised at once, failing only that conversation: 'too_large', 'fatal'.
     Retried: 'busy' (the provider is overloaded, e.g. Gemini 503 "high demand"),
     'rate_limited' (our own per-minute limit), 'retryable' (connection errors, timeouts).
     Raised at once: 'fatal'.
@@ -131,10 +135,12 @@ def with_backoff(
                 kind = classify(exc)
                 _bump(f"api_error_{kind}")
                 if kind in STOP_KINDS:
-                    STOP_REASON.setdefault("reason", f"{kind}: {str(exc)[:300]}")
+                    from gate.ledger import scrub  # scrubbed before the cut, so no key is left half cut
+
+                    STOP_REASON.setdefault("reason", f"{kind}: {scrub(str(exc))[:300]}")
                     QUOTA_STOP.set()
                     raise QuotaStop(STOP_REASON["reason"]) from exc
-                if kind == "fatal":
+                if kind in ("fatal", "too_large"):
                     raise
                 last = exc
                 if attempt < max_attempts - 1:

@@ -50,18 +50,21 @@ models:
   groq/openai/gpt-oss-20b:
     provider: groq
     tpm_counts: total
-    roles: [judge]   # different model family from the Gemma agent (SPEC.md section 3)
-    rpm: null   # TODO: read from the Groq console
-    rpd: null
-    tpm: null
-    tpd: null
-    checked: null
+    roles: []   # not used: Aakash picked gpt-oss-120b as the judge on Nov 27, 2026
+    rpm: 30     # Groq's docs table, Nov 26, 2026; the fetch could not confirm it is the Free plan tab
+    rpd: 1000
+    tpm: 8000
+    tpd: 200000
+    checked: 2026-11-26
     source: https://console.groq.com/docs/rate-limits
 
   groq/openai/gpt-oss-120b:
     provider: groq
     tpm_counts: total
-    roles: []   # ruled out as the agent on Nov 23, 2026: an 8,064-token request hit the 8,000 tokens/min cap
+    # Judge from Nov 27, 2026 (SPEC.md section 3): a different model family from the Gemma agent.
+    # One transcript per call fits the 8,000 tokens/min cap. Ruled out as the agent on Nov 23, 2026:
+    # an 8,064-token agent request hit that cap. Confirm the limits on the Groq console before judging.
+    roles: [judge]
     rpm: 30
     rpd: 1000
     tpm: 8000

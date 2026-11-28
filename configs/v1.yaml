@@ -1,0 +1,20 @@
+run_id: v1
+purpose: v1 agent on 30 train tasks covering every policy edit (SPEC.md section 9). Tag v1 after this run if it
+  ends cleanly, before the baseline (PREREG.md section 3).
+split: train
+# From gate.coverage.pick_v1 (seed 300, 2 tasks per edit first, then a random fill). Rule decided by
+# Aakash on Nov 27, 2026. A test checks this list against the draw. Redrawn the same day after the
+# audit added train task 66 to edit E2's list: 76 came in, 80 went out.
+task_ids: [3, 4, 7, 10, 20, 23, 25, 28, 29, 31, 43, 50, 58, 63, 67, 75, 76, 78, 81, 84, 88, 89, 91, 92, 96, 104, 107, 109, 112, 113]
+trials: 1
+seed: 300
+# Same models and settings as smoke-gemma-2 (SPEC.md section 16).
+agent: {model: gemini/gemma-4-31b-it, args: {temperature: 0.0}}
+user: {model: gemini/gemini-3.5-flash-lite, args: {temperature: 0.0, reasoning_effort: medium}}
+max_concurrency: 1
+max_steps: 200
+max_errors: 10
+max_retries: 2
+retry_delay: 30
+# The Larkhaven policy (client/policy_changes.md). The agent reads this file.
+policy_file: client/policy.md
