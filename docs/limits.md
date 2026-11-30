@@ -39,7 +39,7 @@ Run with tau2's real retail agent prompt (system prompt, policy and all 16 tools
 - Tokenizer: the turn-1 prompt is 4,808 tokens for Gemma and 3,365 by OpenAI's count, a ratio of 1.43. Applied to tau2's published run: about 82K Gemma tokens per conversation, and the largest request about 15,100 tokens against the 16,000-a-minute cap.
 - Thinking is on by default: 53 to 79 reasoning tokens per call.
 - The free endpoint was very busy. Gemma 4 31B: 11 of 14 calls got 503 "This model is currently experiencing high demand"; 3 of 4 turns got through after retries. Gemma 4 26B: 5 of 5 calls got 503. Gemini 3.5 Flash Lite: 1 of 1 call fine, 0.5 seconds.
-- The runner now retries up to 12 times with waits capped at 2 minutes, so a busy spike does not restart a conversation.
+- The runner now retries up to 12 times with waits capped at 2 minutes, so a busy spike does not restart a conversation. (Since Nov 30, 2026: up to 20 times while the provider is overloaded. See `DEVIATIONS.md`.)
 
 ## Gemma smoke test (Nov 26, 2026, run `smoke-gemma`, commit f4360e8)
 

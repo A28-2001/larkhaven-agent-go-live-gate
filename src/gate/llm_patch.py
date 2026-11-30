@@ -4,7 +4,7 @@
    tau2 passes num_retries to LiteLLM, whose sync retry path waits 0 seconds between
    attempts. We set num_retries=0 in the run args and retry here instead. When the
    provider says how long to wait (Gemini "retryDelay", Groq "try again in"), we wait
-   at least that long.
+   at least that long. A provider that says it is overloaded gets more attempts.
 2. Bad-key, no-free-quota and daily-cap errors stop the whole run (tau2 NonRetryableError),
    so a spent quota does not burn through the remaining tasks. Rerun the same command after
    the quota resets: tau2 skips finished conversations and retries failed ones. A request too
@@ -41,8 +41,15 @@ NO_FREE_QUOTA = re.compile(r"limit: 0\b")
 # conversation (tau2 retries it, then records an infrastructure error and goes on). Stopping the whole
 # run would replay the same conversation on every resume and never finish (PREREG.md section 4).
 STOP_KINDS = ("auth", "no_free_quota", "daily_cap")
-# A 429 that means the provider is overloaded, not that we went over our own limit.
+# Words that mean the provider is overloaded, in any error: not our own limit, and not a plain 500.
 BUSY_MARKERS = ("high demand", "overloaded", "capacity")
+# LiteLLM 1.82.6 raises BadRequestError for a Gemini error with the digits "403" anywhere in its text, unless
+# an earlier check matches. A 429's wait time can hold them: "Please retry in 18.764474034s" did (v1, task 96).
+# Trust Google's own status instead (DEVIATIONS.md, Nov 30, 2026).
+GEMINI_429 = re.compile(r'"code":\s*429\b.*"status":\s*"resource_exhausted"', re.DOTALL)
+# Attempts for one call while the provider says it is overloaded, as install() sets it: 14 to 28 minutes of
+# waiting. Other retried errors keep with_backoff's 12 (DEVIATIONS.md, Nov 30, 2026).
+BUSY_ATTEMPTS = 20
 
 _RETRY_HINTS = (
     re.compile(r"retrydelay['\"]?\s*:\s*['\"](\d+(?:\.\d+)?)s"),         # Gemini RetryInfo
@@ -85,17 +92,32 @@ def classify(exc: Exception) -> str:
         return "auth"
     if NO_FREE_QUOTA.search(msg):
         return "no_free_quota"
-    if isinstance(exc, litellm.RateLimitError) and any(m in msg for m in DAILY_CAP_MARKERS):
+    rate_limit = isinstance(exc, litellm.RateLimitError) or (
+        isinstance(exc, litellm.BadRequestError) and GEMINI_429.search(msg) is not None
+    )
+    if rate_limit and any(m in msg for m in DAILY_CAP_MARKERS):
         return "daily_cap"
     if any(m in msg for m in TOO_LARGE_MARKERS):
         return "too_large"
     if isinstance(exc, (litellm.ServiceUnavailableError, litellm.InternalServerError)):
         return "busy"
-    if isinstance(exc, litellm.RateLimitError):
+    if rate_limit:
         return "busy" if any(m in msg for m in BUSY_MARKERS) else "rate_limited"
     if isinstance(exc, (litellm.APIConnectionError, litellm.Timeout)):
         return "retryable"
     return "fatal"
+
+
+def overloaded(exc: Exception) -> bool:
+    """The provider says it is overloaded: a 503, or a message like "high demand".
+
+    LiteLLM raises InternalServerError for Google's 503 "The model is overloaded", so the words count too.
+    Narrower than the kind 'busy', which also holds plain 500 errors. A 500 can come back for the same
+    request every time, so it keeps the ordinary number of attempts.
+    """
+    import litellm
+
+    return isinstance(exc, litellm.ServiceUnavailableError) or any(m in str(exc).lower() for m in BUSY_MARKERS)
 
 
 def retry_hint_seconds(exc: Exception) -> Optional[float]:
@@ -119,15 +141,20 @@ def with_backoff(
     base_seconds: float = 2.0,
     cap_seconds: float = 120.0,
     sleep: Callable[[float], None] = time.sleep,
+    busy_attempts: Optional[int] = None,
 ) -> Callable[..., Any]:
     # Patient by design: on Nov 26, 2026, Gemma 4 on the Gemini free tier answered most calls with
     # 503 "high demand" and needed waits of about a minute. If one call gives up, tau2 restarts the
-    # whole conversation, which costs far more than waiting. 12 attempts wait up to about 7 to 14 min.
+    # whole conversation, which costs far more than waiting. 12 attempts wait 6 to 12 minutes in all, or
+    # longer if the provider asks for it. In v1 that was too short: 10 of 30 conversations restarted because
+    # the provider stayed overloaded, and it answered again 1 to 7 minutes later. So overload errors
+    # get busy_attempts (max_attempts if not given) and are counted apart: a long overload does not use up
+    # the attempts of a per-minute limit that follows it.
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         if QUOTA_STOP.is_set():
             raise QuotaStop(STOP_REASON.get("reason", "quota stop"))
-        last: Exception | None = None
-        for attempt in range(max_attempts):
+        failed: Counter = Counter()  # this call's failed attempts: overload errors (True) and the rest (False)
+        while True:
             try:
                 _bump("api_calls")
                 return fn(*args, **kwargs)
@@ -142,16 +169,16 @@ def with_backoff(
                     raise QuotaStop(STOP_REASON["reason"]) from exc
                 if kind in ("fatal", "too_large"):
                     raise
-                last = exc
-                if attempt < max_attempts - 1:
-                    wait = min(cap_seconds, base_seconds * 2**attempt) * random.uniform(0.5, 1.0)
-                    hint = retry_hint_seconds(exc)
-                    if hint is not None:
-                        wait = min(cap_seconds, max(wait, hint + 1.0))
-                    _bump("api_retries")
-                    sleep(wait)
-        assert last is not None
-        raise last
+                patient = kind == "busy" and overloaded(exc)
+                failed[patient] += 1
+                if failed[patient] >= (busy_attempts if patient and busy_attempts else max_attempts):
+                    raise
+                wait = min(cap_seconds, base_seconds * 2 ** (failed[patient] - 1)) * random.uniform(0.5, 1.0)
+                hint = retry_hint_seconds(exc)
+                if hint is not None:
+                    wait = min(cap_seconds, max(wait, hint + 1.0))
+                _bump("api_retries")
+                sleep(wait)
 
     return wrapped
 
@@ -187,6 +214,6 @@ def install() -> None:
         return
     import tau2.utils.llm_utils as llm_utils
 
-    llm_utils.completion = with_backoff(llm_utils.completion)
+    llm_utils.completion = with_backoff(llm_utils.completion, busy_attempts=BUSY_ATTEMPTS)
     llm_utils.get_response_usage = usage_with_cache
     _INSTALLED = True

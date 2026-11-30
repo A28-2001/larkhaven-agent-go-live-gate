@@ -239,6 +239,197 @@ def test_busy_and_rate_limited_errors_are_counted_apart():
     assert llm_patch.STATS["api_error_busy"] == 1 and llm_patch.STATS["api_error_rate_limited"] == 1
 
 
+# Seen in v1 on Nov 30, 2026 (DEVIATIONS.md). The tests below send Google's replies through the installed LiteLLM.
+
+
+def _litellm_error_for(status: int, state: str, message: str, details: list | None = None) -> Exception:
+    """The exception the installed LiteLLM raises when Google answers with this error."""
+    import httpx
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    body = json.dumps({"error": {"code": status, "message": message, "status": state, "details": details or []}}, indent=2)
+    reply = httpx.MockTransport(lambda request: httpx.Response(status, text=body, request=request))
+    with pytest.raises(Exception) as e:
+        litellm.completion(model="gemini/gemma-4-31b-it", messages=[{"role": "user", "content": "hi"}],
+                           api_key="FAKEKEY0000test0000", client=HTTPHandler(client=httpx.Client(transport=reply)),
+                           num_retries=0)
+    return e.value
+
+
+def _v1_429(wait: str, quota_id: str = "GenerateContentInputTokensPerModelPerMinute-FreeTier") -> Exception:
+    return _litellm_error_for(
+        429, "RESOURCE_EXHAUSTED",
+        "You exceeded your current quota, please check your plan and billing details.\n* Quota exceeded for metric: "
+        "generativelanguage.googleapis.com/generate_content_free_tier_input_token_count, limit: 16000, model: "
+        f"gemma-4-31b\nPlease retry in {wait}s.",
+        [{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaId": quota_id}]},
+         {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": f"{int(float(wait))}s"}],
+    )
+
+
+def _busy_503() -> Exception:
+    return _litellm_error_for(503, "UNAVAILABLE", "This model is currently experiencing high demand. Spikes in demand "
+                                                  "are usually temporary. Please try again later.")
+
+
+@pytest.mark.parametrize("wait, seconds", [("18.764474034", 18.76), ("37.685766403", 37.69)])
+def test_per_minute_429_with_403_in_its_wait_time_is_waited_out(wait, seconds):
+    exc = _v1_429(wait)
+    assert type(exc) is litellm.BadRequestError  # LiteLLM took the digits "403" for HTTP 403
+    assert llm_patch.classify(exc) == "rate_limited"
+    calls, sleeps = [], []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise exc
+        return "ok"
+
+    assert llm_patch.with_backoff(flaky, sleep=sleeps.append)() == "ok"
+    assert len(calls) == 2 and sleeps[0] == pytest.approx(seconds + 1.0, abs=1.0)
+    assert llm_patch.STATS["api_error_rate_limited"] == 1 and llm_patch.STATS["api_error_fatal"] == 0
+
+
+def test_daily_cap_with_403_in_its_wait_time_still_stops_the_run():
+    exc = _v1_429("18.764474034", "GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+    assert type(exc) is litellm.BadRequestError
+
+    def capped():
+        raise exc
+
+    with pytest.raises(llm_patch.QuotaStop, match="daily_cap"):
+        llm_patch.with_backoff(capped, sleep=lambda s: None)()
+
+
+def test_an_ordinary_429_is_still_a_rate_limit():
+    exc = _v1_429("18.764474134")
+    assert type(exc) is litellm.RateLimitError and llm_patch.classify(exc) == "rate_limited"
+
+
+def test_a_real_403_and_other_bad_requests_still_fail_at_once():
+    denied = _litellm_error_for(403, "PERMISSION_DENIED", "The caller does not have permission")
+    invalid = _litellm_error_for(400, "INVALID_ARGUMENT", "Request contains an invalid argument.")
+    quoted = litellm.BadRequestError(message='the text quotes "code": 429 but Google sent no status',
+                                     model="gemma-4-31b-it", llm_provider="gemini")
+    for exc in (denied, invalid, quoted):
+        calls = []
+
+        def bad():
+            calls.append(1)
+            raise exc
+
+        assert llm_patch.classify(exc) == "fatal"
+        with pytest.raises(type(exc)):
+            llm_patch.with_backoff(bad, sleep=lambda s: None, busy_attempts=llm_patch.BUSY_ATTEMPTS)()
+        assert len(calls) == 1
+
+
+def _fails(errors: list[Exception]):
+    """A call that raises these errors in order, then succeeds. Counts its calls in .calls."""
+    def fn():
+        fn.calls += 1
+        if fn.calls <= len(errors):
+            raise errors[fn.calls - 1]
+        return "ok"
+
+    fn.calls = 0
+    return fn
+
+
+# Two ways Google says it is overloaded. LiteLLM raises a different exception for the second one, and the
+# third 503 has no word in it that says so.
+OVERLOADS = {
+    "high demand": _busy_503,
+    "overloaded": lambda: _litellm_error_for(503, "UNAVAILABLE", "The model is overloaded. Please try again later."),
+    "503 only": lambda: _litellm_error_for(503, "UNAVAILABLE", "The service is currently unavailable."),
+}
+
+
+def test_litellm_raises_different_exceptions_for_an_overload():
+    kinds = {name: type(make()).__name__ for name, make in OVERLOADS.items()}
+    assert kinds == {"high demand": "ServiceUnavailableError", "overloaded": "InternalServerError",
+                     "503 only": "ServiceUnavailableError"}
+
+
+@pytest.mark.parametrize("name", list(OVERLOADS))
+def test_an_overloaded_provider_gets_20_attempts(name):
+    busy = OVERLOADS[name]()
+    assert llm_patch.classify(busy) == "busy" and llm_patch.overloaded(busy)
+    sleeps = []
+    fn = _fails([busy] * (llm_patch.BUSY_ATTEMPTS - 1))
+    assert llm_patch.with_backoff(fn, sleep=sleeps.append, busy_attempts=llm_patch.BUSY_ATTEMPTS)() == "ok"
+    assert fn.calls == 20 and len(sleeps) == 19
+    assert 14 * 60 <= sum(sleeps) <= 28.2 * 60 and max(sleeps) <= 120
+
+    fn = _fails([busy] * 100)
+    with pytest.raises(type(busy)):
+        llm_patch.with_backoff(fn, sleep=lambda s: None, busy_attempts=llm_patch.BUSY_ATTEMPTS)()
+    assert fn.calls == 20
+
+
+def test_a_429_for_lack_of_capacity_counts_as_an_overload():
+    exc = _litellm_error_for(429, "RESOURCE_EXHAUSTED", "Resource exhausted: out of capacity. Please try again later.")
+    assert llm_patch.classify(exc) == "busy"
+    fn = _fails([exc] * 100)
+    with pytest.raises(type(exc)):
+        llm_patch.with_backoff(fn, sleep=lambda s: None, busy_attempts=llm_patch.BUSY_ATTEMPTS)()
+    assert fn.calls == 20
+
+
+def test_a_daily_cap_during_an_overload_stops_the_run():
+    fn = _fails([_busy_503()] * 15 + [_v1_429("18.7", "GenerateRequestsPerDayPerProjectPerModel-FreeTier")])
+    with pytest.raises(llm_patch.QuotaStop, match="daily_cap"):
+        llm_patch.with_backoff(fn, sleep=lambda s: None, busy_attempts=llm_patch.BUSY_ATTEMPTS)()
+    assert fn.calls == 16
+
+
+@pytest.mark.parametrize("kind", ["rate_limited", "retryable", "busy"])
+def test_every_other_error_keeps_12_attempts(kind):
+    exc = {
+        "rate_limited": lambda: _v1_429("18.764474134"),
+        "retryable": lambda: litellm.APIConnectionError(message="no route", llm_provider="gemini", model="m"),
+        # A plain 500 counts as busy in the stats, but can come back for the same request every time.
+        "busy": lambda: _litellm_error_for(500, "INTERNAL", "An internal error has occurred."),
+    }[kind]()
+    assert llm_patch.classify(exc) == kind
+    fn = _fails([exc] * 100)
+    with pytest.raises(type(exc)):
+        llm_patch.with_backoff(fn, sleep=lambda s: None, busy_attempts=llm_patch.BUSY_ATTEMPTS)()
+    assert fn.calls == 12
+
+
+def test_without_busy_attempts_an_overloaded_provider_gets_12():
+    fn = _fails([_busy_503()] * 100)
+    with pytest.raises(litellm.ServiceUnavailableError):
+        llm_patch.with_backoff(fn, sleep=lambda s: None)()
+    assert fn.calls == 12
+
+
+def test_overload_errors_do_not_use_up_the_attempts_of_other_errors():
+    busy, limited = _busy_503(), _v1_429("18.764474134")
+    fn = _fails([busy] * 19 + [limited] * 11)
+    assert llm_patch.with_backoff(fn, sleep=lambda s: None, busy_attempts=llm_patch.BUSY_ATTEMPTS)() == "ok"
+    fn = _fails([limited, busy] * 11 + [limited])
+    with pytest.raises(litellm.RateLimitError):  # the 12th per-minute limit
+        llm_patch.with_backoff(fn, sleep=lambda s: None, busy_attempts=llm_patch.BUSY_ATTEMPTS)()
+    assert fn.calls == 23
+
+
+def test_install_gives_tau2_calls_the_longer_wait(monkeypatch):
+    import tau2.utils.llm_utils as llm_utils
+
+    busy = _busy_503()
+    fn = _fails([busy] * (llm_patch.BUSY_ATTEMPTS - 1))
+    real = llm_patch.with_backoff
+    monkeypatch.setattr(llm_patch, "with_backoff", lambda f, **kw: real(f, sleep=lambda s: None, **kw))
+    monkeypatch.setattr(llm_utils, "completion", fn)
+    monkeypatch.setattr(llm_utils, "get_response_usage", llm_utils.get_response_usage)
+    monkeypatch.setattr(llm_patch, "_INSTALLED", False)
+    llm_patch.install()
+    assert llm_utils.completion is not fn
+    assert llm_utils.completion() == "ok" and fn.calls == 20
+
+
 def test_groq_retry_hint_with_minutes():
     exc = _rate_limit("Rate limit reached on tokens per minute (TPM). Please try again in 1m26.4s.")
     assert llm_patch.retry_hint_seconds(exc) == pytest.approx(86.4)
