@@ -1,0 +1,67 @@
+run_id: v1
+purpose: v1 agent on 30 train tasks covering every policy edit (SPEC.md section 9).
+  Tag v1 after this run if it ends cleanly, before the baseline (PREREG.md section
+  3).
+created_utc: '2026-11-28T02:01:02+00:00'
+git_commit: 521663a071dd66d4ab0b054758192d96d0b9c116
+git_dirty: false
+tau2_commit: 768f3d8fe8528b4f32a5096f9ed008ae50f48ead
+domain: retail
+split: train
+task_ids:
+- '3'
+- '4'
+- '7'
+- '10'
+- '20'
+- '23'
+- '25'
+- '28'
+- '29'
+- '31'
+- '43'
+- '50'
+- '58'
+- '63'
+- '67'
+- '75'
+- '76'
+- '78'
+- '81'
+- '84'
+- '88'
+- '89'
+- '91'
+- '92'
+- '96'
+- '104'
+- '107'
+- '109'
+- '112'
+- '113'
+trials: 1
+seed: 300
+agent:
+  model: gemini/gemma-4-31b-it
+  args:
+    temperature: 0.0
+  provider: gemini
+user:
+  model: gemini/gemini-3.5-flash-lite
+  args:
+    temperature: 0.0
+    reasoning_effort: medium
+  provider: gemini
+temperature:
+  agent: 0.0
+  user: 0.0
+max_steps: 200
+max_errors: 10
+max_concurrency: 1
+policy_file: client/policy.md
+policy_sha256: e86ebd2d9d8ee27addccec93bc55a40acc2ab625377e7e1afb4534f0f10aa8c9
+evaluation: tau2 env evaluation type (database end state only)
+communicate_scorer: substring (no LLM)
+patches: 'gate.llm_patch: backoff, quota stop, cached-token usage; gate.policy_patch:
+  the agent reads policy_file'
+stage: null

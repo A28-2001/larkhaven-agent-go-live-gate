@@ -1,0 +1,2 @@
+{"timestamp_utc": "2026-11-30T19:59:21+00:00", "status": "incomplete", "stats": {"api_calls": 2032, "api_error_busy": 1108, "api_retries": 1358, "api_error_rate_limited": 249, "api_error_retryable": 15, "api_error_fatal": 2}}
+{"timestamp_utc": "2026-11-30T22:05:36+00:00", "status": "complete", "stats": {"api_calls": 232, "api_error_busy": 127, "api_retries": 167, "api_error_rate_limited": 40}}
