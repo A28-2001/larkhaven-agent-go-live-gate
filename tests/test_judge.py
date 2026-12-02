@@ -56,11 +56,11 @@ def test_the_judge_is_the_free_groq_model():
 
 def test_a_long_conversation_is_shortened_to_fit_the_minute_cap():
     task, sim = _task(long_tool_result=60_000)
-    msgs, limit, n = judge.build(task, sim, tpm=8000)
-    assert limit is not None and n + judge.ANSWER_TOKENS <= 8000
+    msgs, view, n = judge.build(task, sim, tpm=8000)
+    assert view["cut_to"] is not None and n + judge.ANSWER_TOKENS <= 8000
     assert "characters cut for length" in msgs[1]["content"]
     short_task, short_sim = _task()
-    assert judge.build(short_task, short_sim, tpm=8000)[1] is None
+    assert judge.build(short_task, short_sim, tpm=8000)[1] == {"compacted": False, "cut_to": None}
 
 
 def test_an_invalid_answer_is_retried_and_the_record_keeps_model_and_versions():
@@ -118,3 +118,58 @@ def test_the_judge_refuses_unlabeled_label_runs(tmp_path, monkeypatch):
         judge.run("persona-vague", complete=FakeModel(GOOD), sleep=lambda s: None, out_dir=tmp_path / "judge")
     with pytest.raises(SystemExit, match="not labeled yet"):
         judge.plan("persona-vague")
+
+
+def test_records_are_compacted_without_losing_what_the_judge_needs():
+    from tau2.domains.retail.environment import get_environment
+
+    db = get_environment().tools.db
+    order = db.orders[sorted(db.orders)[0]].model_dump()
+    raw = json.dumps(order)
+    short = transcript.compact(raw)
+    assert len(short) < len(raw)
+    for value in [order["order_id"], order["status"], *[it["item_id"] for it in order["items"]],
+                  *[it["name"] for it in order["items"]], *[p["payment_method_id"] for p in order["payment_history"]]]:
+        assert str(value) in short
+    product = db.products[sorted(db.products)[0]].model_dump()
+    short = transcript.compact(json.dumps(product))
+    assert all(v in short for v in product["variants"]) and product["name"] in short
+    user = db.users[sorted(db.users)[0]].model_dump()
+    short = transcript.compact(json.dumps(user))
+    assert user["email"] in short and all(pm in short for pm in user["payment_methods"])
+    assert transcript.compact("not json") == "not json"
+
+
+def test_the_labeler_always_sees_full_tool_results():
+    task, sim = _task(long_tool_result=5_000)
+    assert "x" * 5_000 in transcript.render(task, sim)
+
+
+class RateLimitError(Exception):  # named like litellm's: the judge matches error classes by name
+    pass
+
+
+class Flaky:
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+
+    def __call__(self, **kwargs):
+        out = self.outcomes.pop(0)
+        if isinstance(out, Exception):
+            raise out
+        return _resp(out)
+
+
+def test_a_rate_limit_is_waited_out_and_a_daily_limit_stops_the_run(tmp_path, monkeypatch):
+    task, sim = _task()
+    waits = []
+    rec = judge.judge_one(task, sim, "v1", Flaky(RateLimitError("Rate limit reached: tokens per minute (TPM)"), GOOD),
+                          tpm=8000, sleep=waits.append)
+    assert rec["task_resolved"]["answer"] == "yes" and waits == [30] and rec["judge_version"] == judge.JUDGE_VERSION
+    _practice_run(tmp_path, monkeypatch)
+    daily = Flaky(GOOD, RateLimitError("Rate limit reached for model openai/gpt-oss-120b: tokens per day (TPD)"))
+    stats = judge.run("practice", complete=daily, sleep=lambda s: None, out_dir=tmp_path / "judge")
+    assert stats["judged"] == 1 and stats["stopped_for_daily_limit"] == 1 and "per day" in stats["groq_said"]
+    other = Flaky(ValueError("bad request"))
+    with pytest.raises(ValueError):
+        judge.judge_one(task, sim, "v1", other, tpm=8000, sleep=lambda s: None)

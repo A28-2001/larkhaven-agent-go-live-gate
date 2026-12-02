@@ -61,7 +61,78 @@ def _cut(text: str, limit: Optional[int]) -> str:
     return f"{text[:limit]} [... {len(text) - limit:,} characters cut for length]"
 
 
-def chat(messages: list[dict[str, Any]], tool_limit: Optional[int] = None) -> list[str]:
+def _money(x: Any) -> str:
+    try:
+        return f"${float(x):,.2f}"
+    except (TypeError, ValueError):
+        return str(x)
+
+
+def _opts(o: Any) -> str:
+    return ", ".join(f"{k} {v}" for k, v in (o or {}).items())
+
+
+def _compact_order(d: dict[str, Any]) -> str:
+    parts = [f"order {d.get('order_id')} (user {d.get('user_id')}): status {d.get('status')}",
+             "items: " + "; ".join(f"{it.get('name')} item {it.get('item_id')} ({_opts(it.get('options'))}) "
+                                   f"{_money(it.get('price'))}" for it in d.get("items") or [])]
+    if d.get("address"):
+        parts.append(f"ship to {_address(d['address'])}")
+    pays = "; ".join(f"{p.get('transaction_type')} {_money(p.get('amount'))} {p.get('payment_method_id')}"
+                     for p in d.get("payment_history") or [])
+    if pays:
+        parts.append(f"payments: {pays}")
+    for f in d.get("fulfillments") or []:
+        parts.append(f"tracking {', '.join(map(str, f.get('tracking_id') or []))} for items "
+                     f"{', '.join(map(str, f.get('item_ids') or []))}")
+    for key in ("cancel_reason", "exchange_items", "exchange_new_items", "exchange_payment_method_id",
+                "exchange_price_difference", "return_items", "return_payment_method_id"):
+        if d.get(key) is not None:
+            parts.append(f"{key.replace('_', ' ')}: {d[key]}")
+    return "; ".join(parts)
+
+
+def _compact_product(d: dict[str, Any]) -> str:
+    variants = "; ".join(f"item {v.get('item_id', k)} ({_opts(v.get('options'))}) {_money(v.get('price'))}"
+                         + ("" if v.get("available", True) else " unavailable")
+                         for k, v in (d.get("variants") or {}).items())
+    return f"product {d.get('name')} (product {d.get('product_id')}): variants: {variants}"
+
+
+def _payment_method(pm: dict[str, Any]) -> str:
+    src = pm.get("source")
+    if src == "credit_card":
+        return f"{pm.get('id')} ({pm.get('brand')} card ending {pm.get('last_four')})"
+    if src == "gift_card":
+        return f"{pm.get('id')} (gift card, balance {_money(pm.get('balance'))})"
+    return f"{pm.get('id')} ({src})"
+
+
+def _compact_user(d: dict[str, Any]) -> str:
+    name = d.get("name") or {}
+    pms = "; ".join(_payment_method(pm) for pm in (d.get("payment_methods") or {}).values())
+    return (f"user {d.get('user_id')}: {name.get('first_name')} {name.get('last_name')}, email {d.get('email')}, "
+            f"address {_address(d.get('address') or {})}; payment methods: {pms}; "
+            f"orders: {', '.join(map(str, d.get('orders') or []))}")
+
+
+def compact(text: str) -> str:
+    """An order, product or user record from a tool, without the JSON syntax: same fields, fewer tokens."""
+    try:
+        d = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return text
+    if isinstance(d, dict):
+        if "order_id" in d and "items" in d:
+            return _compact_order(d)
+        if "variants" in d:
+            return _compact_product(d)
+        if "payment_methods" in d:
+            return _compact_user(d)
+    return text
+
+
+def chat(messages: list[dict[str, Any]], tool_limit: Optional[int] = None, compact_tools: bool = False) -> list[str]:
     out = []
     for m in messages:
         role = m.get("role")
@@ -75,7 +146,7 @@ def chat(messages: list[dict[str, Any]], tool_limit: Optional[int] = None) -> li
                 out.append(f"Agent calls {tc['name']}({json.dumps(tc.get('arguments') or {}, sort_keys=True)})")
         elif role == "tool":
             tag = "Tool result (error)" if m.get("error") else "Tool result"
-            out.append(f"{tag}: {_cut(text, tool_limit)}")
+            out.append(f"{tag}: {_cut(compact(text) if compact_tools else text, tool_limit)}")
     return out
 
 
@@ -156,11 +227,13 @@ def database_changes(task: dict[str, Any], messages: list[dict[str, Any]]) -> li
     return out or ["No order or user changed."]
 
 
-def render(task: dict[str, Any], sim: dict[str, Any], tool_limit: Optional[int] = None) -> str:
-    """The conversation as the labeler and the judge read it."""
+def render(task: dict[str, Any], sim: dict[str, Any], tool_limit: Optional[int] = None,
+           compact_tools: bool = False) -> str:
+    """The conversation as the labeler and the judge read it. The labeler always gets the full tool
+    results. The judge gets them compacted, and then cut, only when a call would not fit otherwise."""
     messages = sim["messages"]
     return "\n".join([
         "## The customer's instructions", *instructions(task), "",
-        "## The chat", *chat(messages, tool_limit), "",
+        "## The chat", *chat(messages, tool_limit, compact_tools), "",
         "## Database changes", *database_changes(task, messages),
     ]) + "\n"
