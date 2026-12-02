@@ -3,7 +3,8 @@
 A sealed run's folder holds the .gitignore that gate.runner.seal_run_dir writes. Its conversations,
 per-task scores and attempt log stay away from every person and every piece of code until the final
 run is done. Only the files the seal publishes (gate.runner.SEALED_PUBLIC) may be opened. The backup
-copy named by SEALED_BACKUP_DIR (in .env) is refused whole.
+copy named by SEALED_BACKUP_DIR (in .env) is refused whole, and so is a console log kept next to a
+sealed run folder (data/runs/<run>-console.log).
 
 install() adds a Python audit hook, which cannot be removed: from then on, any open() of such a file
 in this process raises PermissionError. Analysis code (the persona runs, the checker, the metrics,
@@ -79,7 +80,11 @@ def install(runs_dir: Optional[Path] = None) -> list[str]:
     from gate.runner import SEALED_PUBLIC
 
     _public = tuple(SEALED_PUBLIC)
-    found = [(os.path.abspath(d), False) for d in sealed_run_dirs(runs_dir)]
+    dirs = sealed_run_dirs(runs_dir)
+    found = [(os.path.abspath(d), False) for d in dirs]
+    # A console log kept next to a sealed run folder (data/runs/<run>-console.log) may show what the run
+    # printed, so it is refused whole, like the backup.
+    found += [(os.path.abspath(d.parent / f"{d.name}-console.log"), True) for d in dirs]
     backup = backup_dir()
     if backup:
         found.append((os.path.abspath(os.path.expanduser(backup)), True))

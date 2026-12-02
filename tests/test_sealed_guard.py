@@ -68,3 +68,14 @@ def test_the_real_sealed_baseline_is_guarded():
     assert "v1-baseline" in names
     guarded = {os.path.basename(root) for root, _ in sealed_guard._roots}
     assert "v1-baseline" in guarded
+
+
+def test_a_console_log_next_to_a_sealed_folder_is_refused(tmp_path):
+    runs = tmp_path / "runs"
+    _sealed_folder(runs)
+    (runs / "sealed-run-console.log").write_text("x\n")
+    (runs / "practice-console.log").write_text("x\n")
+    sealed_guard.install(runs_dir=runs)
+    with pytest.raises(PermissionError, match="sealed"):
+        open(runs / "sealed-run-console.log")
+    assert (runs / "practice-console.log").read_text() == "x\n"
