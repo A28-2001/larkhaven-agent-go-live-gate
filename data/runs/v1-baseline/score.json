@@ -1,0 +1,7 @@
+{
+  "run_id": "v1-baseline",
+  "conversations": 40,
+  "successes": 31,
+  "success_rate": 0.775,
+  "never_finished_counted_as_failures": 0
+}

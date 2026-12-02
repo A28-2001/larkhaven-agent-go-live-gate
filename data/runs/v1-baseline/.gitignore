@@ -1,0 +1,10 @@
+# Sealed run (PREREG.md, blinding). Written by gate.runner. Only the files listed below are
+# committed: the overall score, the fingerprints of the conversations and per-task scores, and the
+# run info. Conversations and per-task scores stay out of git until the final run is done.
+# Delete this file only after the final run is done.
+*
+!.gitignore
+!score.json
+!tasks.sha256
+!run_info.json.gz
+!api_stats.jsonl
