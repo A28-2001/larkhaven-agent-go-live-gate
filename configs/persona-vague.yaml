@@ -1,0 +1,23 @@
+# Difficult-customer run, style 1: vague and impatient (client/personas.md). Run it with gate.personas:
+#   uv run python -m gate.personas configs/persona-vague.yaml --dry-run
+# The run settings sit under `run:`, so the plain runner (gate.runner) refuses this file.
+persona: vague_impatient
+run:
+  run_id: persona-vague
+  purpose: v1 agent with a vague and impatient simulated customer, on the 10 persona tasks (SPEC.md section 8.5).
+    Reported separately, not part of the gate. All 20 persona conversations are human labels (DEVIATIONS.md).
+  split: train
+  # gate.personas.pick_tasks: seed 300, 10 of the 30 v1 tasks, the same 10 for both styles. Rule picked by
+  # Aakash on Dec 2, 2026. gate.personas refuses any other list.
+  task_ids: [3, 50, 63, 75, 76, 81, 84, 89, 109, 112]
+  trials: 1
+  seed: 300
+  # Same models and settings as configs/v1.yaml. gate.personas refuses any difference.
+  agent: {model: gemini/gemma-4-31b-it, args: {temperature: 0.0}}
+  user: {model: gemini/gemini-3.5-flash-lite, args: {temperature: 0.0, reasoning_effort: medium}}
+  max_concurrency: 1
+  max_steps: 200
+  max_errors: 10
+  max_retries: 2
+  retry_delay: 30
+  policy_file: client/policy.md

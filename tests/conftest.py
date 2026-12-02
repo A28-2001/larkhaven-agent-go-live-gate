@@ -1,8 +1,49 @@
 """Shared test setup."""
 
+import csv
+
 import pytest
 
-from gate import policy_patch
+from gate import policy_patch, sealed_guard
+
+# PREREG.md section 3: no code opens a sealed run's private files before the final run is done.
+# Every test runs with the guard on, so a test that would open one fails instead.
+_REAL_SEALED = set(sealed_guard.install())
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_real_sealed_file_was_touched():
+    # Code that swallowed the guard's PermissionError would pass its test. The guard logs every refusal.
+    import os
+
+    yield
+    real = [(os.path.basename(root), rel) for root, rel in sealed_guard.refused
+            if os.path.basename(root) in _REAL_SEALED and "pytest-of-" not in root]
+    assert not real, f"Code tried to open sealed files of the real repo: {real}"
+
+
+@pytest.fixture(autouse=True)
+def _ledger_without_sealed_runs(monkeypatch, tmp_path_factory):
+    # gate.runner's plan reads the conversations.csv of the latest run of the same models
+    # (measured_minutes_per_conv). Since the baseline finished, that is a sealed run's per-task file.
+    # Until the runner skips sealed runs itself, tests see data/ledger.csv without the rows of sealed
+    # runs. A test that needs its own ledger still sets one.
+    from gate import runner
+
+    src = runner.LEDGER_PATH
+    if not src.is_file():
+        return
+    sealed = {d.name for d in sealed_guard.sealed_run_dirs()}
+    with src.open(newline="") as f:
+        reader = csv.DictReader(f)
+        fields = reader.fieldnames
+        rows = [r for r in reader if r["run_id"] not in sealed]
+    dst = tmp_path_factory.mktemp("ledger") / "ledger.csv"
+    with dst.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    monkeypatch.setattr(runner, "LEDGER_PATH", dst)
 
 
 @pytest.fixture(autouse=True)
