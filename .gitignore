@@ -22,3 +22,6 @@ data/runs/*/work/
 data/runs/*/.results_*
 # gate.runner holds this lock while it works on a run folder.
 data/runs/*/.runner.lock
+
+# Label views (gate.labels show): rebuilt on demand, never committed.
+data/labels/view/

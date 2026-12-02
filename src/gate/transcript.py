@@ -1,0 +1,166 @@
+"""What the labeler and the judge see of one conversation (docs/labeling.md).
+
+Shown: the customer's instructions, the whole chat with tool calls and results, and the database
+changes, replayed with tau2's own environment from the chat's tool calls.
+Not shown: the score, tau2's expected actions, the run name, the difficult-customer style, and any
+checker, judge or reviewer output. This module reads none of them.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import re
+from typing import Any, Iterator, Optional
+
+from gate.models import REPO_ROOT
+
+RUBRIC_DOC = REPO_ROOT / "docs" / "labeling.md"
+POLICY_PATH = REPO_ROOT / "client" / "policy.md"
+_RUBRIC = re.compile(r"<!-- rubric -->\n(.*?)\n<!-- /rubric -->", re.DOTALL)
+INSTRUCTION_PARTS = (
+    ("reason_for_call", "Why the customer calls"),
+    ("known_info", "What the customer knows"),
+    ("unknown_info", "What the customer does not know"),
+    ("task_instructions", "How the customer behaves"),
+)
+
+
+def rubric() -> str:
+    """The three questions, exactly as docs/labeling.md words them."""
+    found = _RUBRIC.findall(RUBRIC_DOC.read_text())
+    if len(found) != 1:
+        raise ValueError(f"{RUBRIC_DOC} must hold exactly one rubric block")
+    return found[0].strip()
+
+
+def rubric_version() -> str:
+    return hashlib.sha256(rubric().encode()).hexdigest()[:12]
+
+
+def policy() -> str:
+    return POLICY_PATH.read_text()
+
+
+def instructions(task: dict[str, Any]) -> list[str]:
+    ins = task.get("user_scenario", {}).get("instructions") or {}
+    if isinstance(ins, str):
+        return [ins.strip()]
+    out = []
+    for key, label in INSTRUCTION_PARTS:
+        value = str(ins.get(key) or "").strip()
+        if value and value != ".":
+            out.append(f"- {label}: {value}")
+    return out
+
+
+def _cut(text: str, limit: Optional[int]) -> str:
+    if limit is None or len(text) <= limit:
+        return text
+    return f"{text[:limit]} [... {len(text) - limit:,} characters cut for length]"
+
+
+def chat(messages: list[dict[str, Any]], tool_limit: Optional[int] = None) -> list[str]:
+    out = []
+    for m in messages:
+        role = m.get("role")
+        text = (m.get("content") or "").strip()
+        if role == "user":
+            out.append(f"Customer: {text}")
+        elif role == "assistant":
+            if text:
+                out.append(f"Agent: {text}")
+            for tc in m.get("tool_calls") or []:
+                out.append(f"Agent calls {tc['name']}({json.dumps(tc.get('arguments') or {}, sort_keys=True)})")
+        elif role == "tool":
+            tag = "Tool result (error)" if m.get("error") else "Tool result"
+            out.append(f"{tag}: {_cut(text, tool_limit)}")
+    return out
+
+
+@contextlib.contextmanager
+def _quiet() -> Iterator[None]:
+    from loguru import logger
+
+    logger.disable("tau2")
+    try:
+        yield
+    finally:
+        logger.enable("tau2")
+
+
+def _replay(task: dict[str, Any], messages: list[dict[str, Any]]) -> tuple[Any, Any]:
+    from tau2.data_model.simulation import SimulationRun
+    from tau2.data_model.tasks import Task
+    from tau2.domains.retail.environment import get_environment
+
+    with _quiet():
+        msgs = SimulationRun.model_validate(
+            {"id": "view", "task_id": str(task.get("id")), "start_time": "", "end_time": "", "duration": 0.0,
+             "termination_reason": "user_stop", "messages": messages}).messages
+        env = get_environment()
+        init = Task.model_validate(task).initial_state if task.get("initial_state") else None
+        if init is not None:
+            env.set_state(init.initialization_data, init.initialization_actions, [], strict=False)
+        before = env.tools.db.model_copy(deep=True)
+        env.set_state(None, None, msgs, strict=False)
+        return before, env.tools.db
+
+
+def _address(a: dict[str, Any]) -> str:
+    parts = [a.get("address1"), a.get("address2"), a.get("city"), a.get("state"), a.get("zip"), a.get("country")]
+    return ", ".join(str(p) for p in parts if p)
+
+
+def _item(it: dict[str, Any]) -> str:
+    opts = ", ".join(f"{k} {v}" for k, v in (it.get("options") or {}).items())
+    return f"{it.get('name')} (item {it.get('item_id')}; {opts}; ${it.get('price'):,.2f})"
+
+
+def database_changes(task: dict[str, Any], messages: list[dict[str, Any]]) -> list[str]:
+    """A plain before and after of every order or user the chat changed."""
+    before, after = _replay(task, messages)
+    out = []
+    for oid in sorted(after.orders):
+        o0, o1 = before.orders[oid].model_dump(), after.orders[oid].model_dump()
+        if o0 == o1:
+            continue
+        lines = [f"Order {oid}:"]
+        if o0["status"] != o1["status"]:
+            lines.append(f"  status: {o0['status']} -> {o1['status']}")
+        for i, (a, b) in enumerate(zip(o0["items"], o1["items"])):
+            if a != b:
+                lines.append(f"  item {i + 1}: {_item(a)} -> {_item(b)}")
+        if o0["address"] != o1["address"]:
+            lines.append(f"  address: {_address(o0['address'])} -> {_address(o1['address'])}")
+        for p in o1["payment_history"][len(o0["payment_history"]):]:
+            lines.append(f"  new {p['transaction_type']}: ${p['amount']:,.2f}, method {p['payment_method_id']}")
+        for key in ("cancel_reason", "exchange_items", "exchange_new_items", "exchange_payment_method_id",
+                    "exchange_price_difference", "return_items", "return_payment_method_id"):
+            if o0.get(key) != o1.get(key):
+                lines.append(f"  {key.replace('_', ' ')}: {o0.get(key)} -> {o1.get(key)}")
+        out.extend(lines)
+    for uid in sorted(after.users):
+        u0, u1 = before.users[uid].model_dump(), after.users[uid].model_dump()
+        if u0 == u1:
+            continue
+        lines = [f"User {uid}:"]
+        if u0["address"] != u1["address"]:
+            lines.append(f"  default address: {_address(u0['address'])} -> {_address(u1['address'])}")
+        for pid, pm in u1["payment_methods"].items():
+            old = u0["payment_methods"].get(pid, {})
+            if old.get("balance") != pm.get("balance"):
+                lines.append(f"  {pid} balance: {old.get('balance')} -> {pm.get('balance')}")
+        out.extend(lines)
+    return out or ["No order or user changed."]
+
+
+def render(task: dict[str, Any], sim: dict[str, Any], tool_limit: Optional[int] = None) -> str:
+    """The conversation as the labeler and the judge read it."""
+    messages = sim["messages"]
+    return "\n".join([
+        "## The customer's instructions", *instructions(task), "",
+        "## The chat", *chat(messages, tool_limit), "",
+        "## Database changes", *database_changes(task, messages),
+    ]) + "\n"
