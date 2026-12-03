@@ -1,6 +1,6 @@
 # How the said-vs-did checker reads a conversation
 
-`src/gate/said_vs_did.py` decides the false-success and money gates on the final run (PREREG.md section 4). It is frozen with the `v2` tag. This page lists, in plain words, the calls it makes where PREREG.md does not spell out the answer. Aakash reviews these before `v2`.
+`src/gate/said_vs_did.py` checks what the agent told the customer against the database (PREREG.md section 4). On the final run it is the second opinion beside Aakash's labels, which decide the false-success gate and the money part of the critical-failure gate (DEVIATIONS.md, 2026-12-03). It still decides the identity part. It is frozen with the `v2` tag. This page lists, in plain words, the calls it makes where PREREG.md does not spell out the answer. Aakash reviews these before `v2`.
 
 Checker version 0.2, Dec 3, 2026. Built and tested only on the v1 practice run, the two Gemma smoke runs and hand-made examples (DEVIATIONS.md, 2026-12-02). On those 36 conversations it finds the same 2 false claims as version 0.1, both confirmed by hand (tasks 58 and 92, see `memo/memo_v1_notes.md`).
 

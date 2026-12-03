@@ -48,3 +48,12 @@ Each answer is yes or no, with a one-line reason. The judge must give the reason
 3. `uv run python -m gate.labels status` shows how many are done, without showing any answer or score.
 
 **The queue.** The 20 difficult-customer conversations come in a seeded shuffle (seed 300). The first 15 are labeled in phase 3, and the last 5 with the fix-check conversations in phase 4 (DEVIATIONS.md, 2026-12-02).
+
+## The final run
+
+Aakash also labels all 80 final-run conversations, in every case (DEVIATIONS.md, 2026-12-03). His labels decide the false-success gate and the money part of the critical-failure gate. The checker is a second opinion.
+
+1. **First pass, blind:** shuffled, before any gate number is computed, and without the checker's output. Each label says whether the conversation has a false success, and whether the agent falsely said that money was already refunded or charged.
+2. **Second look:** he re-reads each conversation where his label and the checker's result disagree. His reviewed label decides. Both passes are kept, and the number of changed labels is reported.
+
+The form for these labels is built in phase 4 [TODO]. Its money guidance adds one case the practice conversations never show: a payment change moves money at once, like an item change.
