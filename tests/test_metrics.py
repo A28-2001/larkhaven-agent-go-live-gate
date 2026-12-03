@@ -137,3 +137,23 @@ def test_metrics_refuse_a_sealed_run(tmp_path, monkeypatch):
     (tmp_path / "final" / ".gitignore").write_text("*\n")
     with pytest.raises(SystemExit, match="sealed"):
         m.load_run("final")
+
+
+def test_a_conversation_the_checker_cannot_replay_stops_the_score(tmp_path, monkeypatch):
+    # Fail closed: a conversation the checker cannot read is not counted as clean (critique round, Dec 3, 2026).
+    import gzip
+    import json
+
+    from gate import said_vs_did
+
+    monkeypatch.setattr(m, "RUNS_DIR", tmp_path)
+    (tmp_path / "practice" / "tasks").mkdir(parents=True)
+    sim = {"trial": 0, "termination_reason": "user_stop", "reward_info": {"reward": 1.0}, "messages": []}
+    (tmp_path / "practice" / "tasks" / "7.json.gz").write_bytes(
+        gzip.compress(json.dumps({"task": {"id": "7"}, "simulations": [sim]}).encode()))
+    unread = said_vs_did.Result("practice", "7", 0, said_vs_did.CHECKER_VERSION, [], [], 0,
+                                error="replay failed: ValueError")
+    monkeypatch.setattr(said_vs_did, "check_run", lambda run_id: [unread])
+    with pytest.raises(SystemExit, match="could not replay task 7 trial 0"):
+        m.load_run("practice", checker=True)
+    assert len(m.load_run("practice")) == 1  # without the checker the run still loads

@@ -301,8 +301,15 @@ def load_run(run_id: str, checker: bool = False) -> list[Conversation]:
     if checker:
         from gate import said_vs_did
 
+        unread = []
         for r in said_vs_did.check_run(run_id):
+            if r.error:
+                unread.append(f"task {r.task_id} trial {r.trial}")
             found[(r.task_id, r.trial)] = {"false_success": r.false_success, "critical": r.critical_failure}
+        if unread:  # fail closed: a conversation the checker cannot replay is not clean
+            raise SystemExit(f"Refusing to score {run_id}: the checker could not replay {', '.join(unread)}, so "
+                             "whether it holds a false success is unknown. A person must label it first "
+                             "(docs/checker_rules.md).")
     reruns = _reruns(run_dir)
     out = []
     for f in sorted((run_dir / "tasks").glob("*.json.gz"), key=lambda p: _task_order(p.name.split(".")[0])):
