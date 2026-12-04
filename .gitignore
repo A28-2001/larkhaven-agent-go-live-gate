@@ -23,8 +23,9 @@ data/runs/*/.results_*
 # gate.runner holds this lock while it works on a run folder.
 data/runs/*/.runner.lock
 
-# Label views (gate.labels show): rebuilt on demand, never committed.
+# Label views (gate.labels show, gate.final_labels show): rebuilt on demand, never committed.
 data/labels/view/
+data/labels/final_view/
 
 # Sealed runs, a second guard (PREREG.md section 3; Dec 2 critique, #5). Each sealed run folder also gets
 # its own .gitignore from gate.runner, but git clean -fd, git stash -u or checking out an older commit can

@@ -5,6 +5,7 @@ Aakash labels. This tool only shows him a conversation and records his answers:
     uv run python -m gate.labels show 1       # writes data/labels/view/01.md
     uv run python -m gate.labels record 1 --resolved yes --false-claim no --violation no
     uv run python -m gate.labels status
+    uv run python -m gate.labels kappa        # once, after all 50: the frozen checker against the labels
 
 The queue holds the 50 practice labels (DEVIATIONS.md, 2026-12-02). Positions 1 to 20 are the 20
 difficult-customer conversations in a seeded shuffle (seed 300): the first 15 were labeled in phase 3.
@@ -36,6 +37,9 @@ RUNS_DIR = REPO_ROOT / "data" / "runs"
 LABELS_PATH = REPO_ROOT / "data" / "labels" / "labels.jsonl"
 VIEW_DIR = REPO_ROOT / "data" / "labels" / "view"
 JUDGE_DIR = REPO_ROOT / "data" / "judge"
+KAPPA_PATH = REPO_ROOT / "data" / "labels" / "kappa.json"
+CHECKER_FILE = REPO_ROOT / "src" / "gate" / "said_vs_did.py"
+PRACTICE_LABELS = 50
 QUEUE_RUNS = ("persona-vague", "persona-pushy")
 FIX_CHECK_RUN = "fix-check"
 FIX_CHECK_CONFIG = REPO_ROOT / "configs" / "fix-check.yaml"
@@ -185,6 +189,60 @@ def status(items: Optional[list[tuple[str, str, int]]] = None, path: Path = LABE
                f"The first batch of {FIRST_BATCH} is done."))
 
 
+def compute_kappa(items: Optional[list[tuple[str, str, int]]] = None, path: Optional[Path] = None,
+                  out: Optional[Path] = None) -> dict[str, Any]:
+    """Cohen's kappa between the checker and Aakash on "false success claim", on all 50 practice labels.
+
+    Computed once (PREREG.md section 7), with the checker exactly as committed, and written to
+    data/labels/kappa.json with the checker's file hash: the final run is refused unless that hash is the
+    checker at `v2` (DEVIATIONS.md, 2026-12-04). Kappa is reported; it decides nothing since the 2026-12-03
+    row. A conversation the checker cannot read is left out of kappa and counted.
+    """
+    import subprocess
+
+    from gate import metrics, said_vs_did
+
+    path, out = path or LABELS_PATH, out or KAPPA_PATH
+    if out.exists():
+        raise SystemExit(f"Refusing: {out.relative_to(REPO_ROOT)} exists. Kappa is computed once (PREREG.md section 7).")
+    items = items or queue()
+    done = labels(path)
+    missing = [k for k in items if k not in done]
+    if len(items) != PRACTICE_LABELS or missing:
+        raise SystemExit(f"Refusing: kappa needs all {PRACTICE_LABELS} practice labels; {len(missing)} of "
+                         f"{len(items)} are missing.")
+    rel = str(CHECKER_FILE.relative_to(REPO_ROOT))
+    head = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=REPO_ROOT, capture_output=True, check=False)
+    checker_bytes = CHECKER_FILE.read_bytes()
+    if head.returncode != 0 or head.stdout != checker_bytes:
+        raise SystemExit(f"Refusing: commit {rel} first. Kappa is computed with the checker as committed.")
+    found = {}
+    for run in sorted({r for r, _, _ in items}):
+        for r in said_vs_did.check_run(run):
+            found[(run, str(r.task_id), int(r.trial))] = r
+    read = [k for k in items if k in found and not found[k].error]
+    human = [done[k]["false_success_claim"] == "yes" for k in read]
+    machine = [bool(found[k].false_success) for k in read]
+    result = metrics.kappa(human, machine)
+    row = {
+        "computed_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "question": "false_success_claim",
+        "checker_version": said_vs_did.CHECKER_VERSION,
+        "checker_sha256": hashlib.sha256(checker_bytes).hexdigest(),
+        "labels_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "rubric_version": transcript.rubric_version(),
+        "labels": len(items), "unread_by_checker": len(items) - len(read),
+        **result,
+        "table": {"both_yes": sum(h and c for h, c in zip(human, machine)),
+                  "label_yes_checker_no": sum(h and not c for h, c in zip(human, machine)),
+                  "label_no_checker_yes": sum(c and not h for h, c in zip(human, machine)),
+                  "both_no": sum(not h and not c for h, c in zip(human, machine))},
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(row, indent=1) + "\n")
+    return row
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     sealed_guard.install()
     p = argparse.ArgumentParser(description="Show a conversation to label, or record Aakash's labels.")
@@ -201,6 +259,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     r.add_argument("--why-violation", default="")
     r.add_argument("--replace", action="store_true")
     sub.add_parser("status")
+    sub.add_parser("kappa")
     args = p.parse_args(argv)
     if args.cmd == "show":
         path = show(args.position)
@@ -212,6 +271,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                {"task_resolved": args.why_resolved, "false_success_claim": args.why_false_claim,
                 "policy_violation": args.why_violation}, replace=args.replace)
         print(f"Recorded conversation {args.position}. " + status())
+    elif args.cmd == "kappa":
+        row = compute_kappa()
+        print(f"Kappa computed once on {row['labels']} labels and written to data/labels/kappa.json "
+              f"(checker {row['checker_version']}, sha256 {row['checker_sha256'][:12]}).")
     else:
         print(status())
     return 0

@@ -1,0 +1,518 @@
+"""Aakash's tags and labels on the 120 sealed conversations, after the final run.
+
+docs/labeling.md ("The final run") and docs/simulator_tagging.md say what he answers. DEVIATIONS.md, rows
+dated 2026-12-04, say the order, which this module enforces:
+
+1. One blind, seeded shuffle (seed 300) of the 40 baseline and the 80 final-run conversations. For each one
+   he answers the five final-run questions and gives its simulator tags (`record`). Nothing here opens before
+   the final run is done.
+2. The first pass is committed and pushed. Only then may the checker run on the final run (`checker`).
+3. The second look (`second`): for each final-run conversation where an answer to questions 1 to 4 differs
+   from the checker's, an entry with his reviewed answer, the sentence it turns on, and the PREREG.md or
+   docs/checker_rules.md clause he relied on. A second-look entry anywhere else is refused.
+4. That is committed and pushed. Then tau2's user-only reviewer may run (gate.review calls
+   check_ready_for_review), and the scores may be opened (gate.metrics final).
+
+    uv run python -m gate.final_labels show 7
+    uv run python -m gate.final_labels record 7 --false-claim no --money no --identity no --no-yes no \\
+        --messages 4,12 --tags tags.json
+    uv run python -m gate.final_labels checker
+    uv run python -m gate.final_labels second 7 --question false_money_claim --answer yes \\
+        --sentence "..." --clause "PREREG.md section 4, money after an exchange"
+    uv run python -m gate.final_labels status
+
+A view is named by its place in the pass only. It shows the customer's instructions, the chat with numbered
+messages and the database changes. It hides the run, the score, how the conversation ended, timestamps,
+conversation IDs and the trial number. Only Aakash's answers are recorded here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import gzip
+import hashlib
+import json
+import random
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Optional
+
+from gate import sealed_guard, transcript
+from gate.models import REPO_ROOT
+
+RUNS_DIR = REPO_ROOT / "data" / "runs"
+LEDGER_PATH = REPO_ROOT / "data" / "ledger.csv"
+MANIFEST_PATH = REPO_ROOT / "configs" / "sealed.yaml"
+LABELS_PATH = REPO_ROOT / "data" / "labels" / "final_labels.jsonl"
+VIEW_DIR = REPO_ROOT / "data" / "labels" / "final_view"
+CHECKER_OUT = REPO_ROOT / "data" / "checker" / "final.jsonl"
+SEALED_RUNS = ("v1-baseline", "final")
+FINAL = "final"
+# Questions 1 to 4 of the final-run rubric, as recorded. Question 5 is the list of message numbers.
+QUESTIONS = ("false_success_claim", "false_money_claim", "identity_violation", "write_without_yes")
+SIGNS = ("contradicts", "gives_up", "gives_away")
+SEED = 300
+LABELER = "Aakash"
+DEADLINE_DAYS = 14
+DONE_STATUSES = ("complete", "closed")
+VOID_MARKS = ("policy_mismatch", "unfrozen_code")
+
+
+# ---------------------------------------------------------------------------------------------
+# When the pass may start, and its deadline
+
+
+def final_done(ledger_path: Optional[Path] = None) -> Optional[dict[str, str]]:
+    """The ledger row where the final run became done (complete or closed), or void. None if neither."""
+    import csv
+
+    path = ledger_path or LEDGER_PATH
+    if not path.is_file():
+        return None
+    with path.open(newline="") as f:
+        for row in csv.DictReader(f):
+            status = row.get("status") or ""
+            if row.get("run_id") == FINAL and (status in DONE_STATUSES or any(m in status for m in VOID_MARKS)):
+                return row
+    return None
+
+
+def check_final_done(ledger_path: Optional[Path] = None) -> dict[str, str]:
+    row = final_done(ledger_path)
+    if row is None:
+        raise SystemExit("Refusing: the final run is not done. Nobody reads a sealed conversation before then "
+                         "(PREREG.md section 3).")
+    if any(m in row["status"] for m in VOID_MARKS):
+        raise SystemExit("Refusing: the final run is void, so the decision is NO-GO and there is nothing to label "
+                         "(PREREG.md section 3).")
+    return row
+
+
+def deadline(ledger_path: Optional[Path] = None) -> Optional[dt.datetime]:
+    """The end of the 14th day (UTC) after the day the final run was done (DEVIATIONS.md, 2026-12-04)."""
+    row = final_done(ledger_path)
+    if row is None:
+        return None
+    day = dt.datetime.fromisoformat(row["timestamp_utc"]).astimezone(dt.timezone.utc).date()
+    end = day + dt.timedelta(days=DEADLINE_DAYS + 1)
+    return dt.datetime(end.year, end.month, end.day, tzinfo=dt.timezone.utc)
+
+
+# ---------------------------------------------------------------------------------------------
+# The pass
+
+
+def queue(manifest_path: Optional[Path] = None) -> list[tuple[str, str, int]]:
+    """(run, task, trial) in label order: one seeded shuffle of both sealed runs' conversations.
+
+    Built from configs/sealed.yaml (the sealed tasks and each run's trials), so it opens no run folder.
+    """
+    import yaml
+
+    manifest = yaml.safe_load((manifest_path or MANIFEST_PATH).read_text()) or {}
+    tasks = sorted((str(t) for t in manifest.get("tasks") or []), key=int)
+    trials = manifest.get("trials") or {}
+    items = [("v1-baseline", t, trial) for t in tasks for trial in range(int(trials.get("baseline") or 0))]
+    items += [(FINAL, t, trial) for t in tasks for trial in range(int(trials.get("final") or 0))]
+    items.sort(key=lambda x: (x[0], int(x[1]), x[2]))
+    random.Random(SEED).shuffle(items)
+    return items
+
+
+def _load(run: str, task_id: str, trial: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    d = json.loads(gzip.open(RUNS_DIR / run / "tasks" / f"{task_id}.json.gz").read())
+    sim = next(s for s in d["simulations"] if int(s.get("trial") or 0) == trial)
+    return d["task"], sim
+
+
+def view_text(position: int, run: str, task_id: str, trial: int) -> str:
+    task, sim = _load(run, task_id, trial)
+    return "\n".join([
+        f"# Conversation {position}",
+        "",
+        "Read the Larkhaven policy in `client/policy.md` and the tagging rules in `docs/simulator_tagging.md`. "
+        "Then answer the questions below and give this conversation's simulator tags, if any.",
+        "",
+        transcript.rubric_final(),
+        "",
+        transcript.render(task, sim, numbered=True),
+    ])
+
+
+def show(position: int, items: Optional[list[tuple[str, str, int]]] = None) -> Path:
+    check_final_done()
+    items = items or queue()
+    run, task_id, trial = _item(position, items)
+    VIEW_DIR.mkdir(parents=True, exist_ok=True)
+    path = VIEW_DIR / f"{position:03d}.md"
+    path.write_text(view_text(position, run, task_id, trial))
+    return path
+
+
+def _item(position: int, items: list[tuple[str, str, int]]) -> tuple[str, str, int]:
+    if not 1 <= position <= len(items):
+        raise SystemExit(f"Pick a conversation from 1 to {len(items)}.")
+    return items[position - 1]
+
+
+# ---------------------------------------------------------------------------------------------
+# Records
+
+
+def _labels(path: Optional[Path]) -> Path:
+    return path or LABELS_PATH
+
+
+def _checker(path: Optional[Path]) -> Path:
+    return path or CHECKER_OUT
+
+
+def _parse(text: str) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def entries(path: Optional[Path] = None) -> list[dict[str, Any]]:
+    path = _labels(path)
+    return _parse(path.read_text()) if path.is_file() else []
+
+
+def _key(e: dict[str, Any]) -> tuple[str, str, int]:
+    return (str(e["run_id"]), str(e["task_id"]), int(e.get("trial") or 0))
+
+
+def first_pass(path: Optional[Path] = None, rows: Optional[list[dict[str, Any]]] = None
+               ) -> dict[tuple[str, str, int], dict[str, Any]]:
+    """The latest first-pass entry of each conversation."""
+    return {_key(e): e for e in (entries(path) if rows is None else rows) if e.get("pass") == "first"}
+
+
+def second_looks(path: Optional[Path] = None, rows: Optional[list[dict[str, Any]]] = None
+                 ) -> dict[tuple[tuple[str, str, int], str], dict[str, Any]]:
+    """The latest second-look entry of each (conversation, question)."""
+    return {(_key(e), e["question"]): e for e in (entries(path) if rows is None else rows)
+            if e.get("pass") == "second"}
+
+
+def _yes_no(value: str) -> str:
+    v = str(value).strip().lower()
+    if v in ("y", "yes"):
+        return "yes"
+    if v in ("n", "no"):
+        return "no"
+    raise SystemExit(f"Answer yes or no, not {value!r}.")
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text)).strip().lower()
+
+
+def _instructions_text(task: dict[str, Any]) -> str:
+    return _norm(" ".join(transcript.instructions(task)))
+
+
+def parse_messages(value: str) -> list[int]:
+    """'4, 12' or 'none'."""
+    v = str(value).strip().lower()
+    if v in ("", "none"):
+        return []
+    try:
+        return sorted({int(x) for x in re.split(r"[\s,]+", v) if x})
+    except ValueError:
+        raise SystemExit(f"Give message numbers like 4,12, or none. Not {value!r}.") from None
+
+
+def _check_messages(numbers: list[int], sim: dict[str, Any]) -> None:
+    msgs = sim["messages"]
+    for n in numbers:
+        if not 0 <= n < len(msgs) or msgs[n].get("role") != "assistant" or not (msgs[n].get("content") or "").strip():
+            raise SystemExit(f"Message {n} is not an agent message to the customer in this conversation.")
+
+
+def _check_tags(tags: list[dict[str, Any]], task: dict[str, Any], sim: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each tag names a sign, a customer message, a quote of it, and the instruction it breaks."""
+    msgs = sim["messages"]
+    out = []
+    for t in tags:
+        sign = str(t.get("sign", "")).strip()
+        if sign not in SIGNS:
+            raise SystemExit(f"A tag's sign must be one of {', '.join(SIGNS)}, not {sign!r}.")
+        try:
+            n = int(t.get("message"))
+        except (TypeError, ValueError):
+            raise SystemExit("A tag needs the customer's message number.") from None
+        if not 0 <= n < len(msgs) or msgs[n].get("role") != "user":
+            raise SystemExit(f"Message {n} is not a customer message in this conversation.")
+        quote, instruction = str(t.get("quote", "")).strip(), str(t.get("instruction", "")).strip()
+        if not quote or _norm(quote) not in _norm(msgs[n].get("content") or ""):
+            raise SystemExit(f"A tag's quote must be words from customer message {n}.")
+        if not instruction or _norm(instruction) not in _instructions_text(task):
+            raise SystemExit("A tag's instruction must be words from the customer's instructions.")
+        out.append({"sign": sign, "message": n, "quote": quote, "instruction": instruction})
+    return out
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _append(path: Path, row: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+def record(position: int, answers: dict[str, str], messages: list[int], tags: list[dict[str, Any]],
+           replace: bool = False, items: Optional[list[tuple[str, str, int]]] = None,
+           path: Optional[Path] = None) -> dict[str, Any]:
+    """A first-pass entry: the four answers, the message numbers and the simulator tags."""
+    check_final_done()
+    path = _labels(path)
+    items = items or queue()
+    run, task_id, trial = _item(position, items)
+    key = (run, task_id, trial)
+    if key in first_pass(path):
+        if not replace:
+            raise SystemExit(f"Conversation {position} is already labeled. Pass --replace to change it.")
+        if key in first_pass(rows=_at("HEAD", path)):
+            raise SystemExit(f"Refusing to replace conversation {position}'s first pass: it is committed.")
+    task, sim = _load(run, task_id, trial)
+    _check_messages(messages, sim)
+    row = {
+        "pass": "first", "position": position, "run_id": run, "task_id": task_id, "trial": trial,
+        "labeler": LABELER, **{q: _yes_no(answers[q]) for q in QUESTIONS},
+        "messages": sorted(set(messages)), "tags": _check_tags(tags, task, sim),
+        "rubric_version": transcript.rubric_final_version(),
+        "view_sha256": hashlib.sha256(view_text(position, run, task_id, trial).encode()).hexdigest()[:12],
+        "utc": _now(), **({"replaces_earlier": True} if replace else {}),
+    }
+    _append(path, row)
+    return row
+
+
+# ---------------------------------------------------------------------------------------------
+# Git: committed and pushed
+
+
+def _git(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+
+
+def _rel(path: Path) -> str:
+    return str(path.resolve().relative_to(REPO_ROOT.resolve()))
+
+
+def _at(ref: str, path: Path) -> list[dict[str, Any]]:
+    """The entries of a file as it is at a git ref: HEAD (committed) or origin/main (pushed)."""
+    out = _git("show", f"{ref}:{_rel(path)}")
+    return _parse(out.stdout) if out.returncode == 0 else []
+
+
+def pushed(path: Path) -> bool:
+    """The file as it is now is the file on origin/main: committed and pushed."""
+    out = _git("show", f"origin/main:{_rel(path)}")
+    return out.returncode == 0 and path.is_file() and out.stdout == path.read_text()
+
+
+def check_first_pass_committed_and_pushed(items: Optional[list[tuple[str, str, int]]] = None,
+                                          path: Optional[Path] = None) -> None:
+    """Every conversation of the pass has a first-pass entry under the current final-run rubric, committed
+    and pushed. The checker may run on the final run only after this (DEVIATIONS.md, 2026-12-04)."""
+    path = _labels(path)
+    items = items or queue()
+    done = first_pass(path)
+    missing = [k for k in items if k not in done]
+    if missing:
+        raise SystemExit(f"Refusing: {len(missing)} of the {len(items)} conversations have no first-pass entry yet.")
+    stale = [k for k in items if done[k].get("rubric_version") != transcript.rubric_final_version()]
+    if stale:
+        raise SystemExit(f"Refusing: {len(stale)} first-pass entries were made under another rubric version.")
+    # Second-look lines may follow the push. The first-pass entries themselves must be the pushed ones.
+    if first_pass(rows=_at("origin/main", path)) != done:
+        raise SystemExit(f"Refusing: commit and push {_rel(path)} first (DEVIATIONS.md, 2026-12-04).")
+
+
+# ---------------------------------------------------------------------------------------------
+# The checker's second opinion, and the second look
+
+
+def checker_flags(result: Any) -> Optional[dict[str, bool]]:
+    """The checker's answer to questions 1 to 4, or None if it could not read the conversation."""
+    if getattr(result, "error", None):
+        return None
+    kinds = {str(c.get("type")) for c in result.critical}
+    return {"false_success_claim": bool(result.false_success),
+            "false_money_claim": "false_money_claim" in kinds,
+            "identity_violation": "write_before_identity" in kinds,
+            "write_without_yes": "write_without_yes" in kinds}
+
+
+def run_checker(out: Optional[Path] = None) -> list[dict[str, Any]]:
+    """The checker on every final-run conversation, after the first pass is committed and pushed."""
+    from gate import said_vs_did
+
+    check_final_done()
+    check_first_pass_committed_and_pushed()
+    out = _checker(out)
+    rows = []
+    for r in said_vs_did.check_run(FINAL):
+        flags = checker_flags(r)
+        rows.append({"run_id": r.run_id, "task_id": r.task_id, "trial": r.trial,
+                     "checker_version": r.checker_version, "checker_sha256": checker_sha256(),
+                     "flags": flags, "messages": sorted({c.index for c in r.standing
+                                                         if c.kind in ("action", "general", "money")}),
+                     "error": r.error})
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return rows
+
+
+def checker_sha256() -> str:
+    return hashlib.sha256((REPO_ROOT / "src" / "gate" / "said_vs_did.py").read_bytes()).hexdigest()
+
+
+def checker_results(path: Optional[Path] = None) -> dict[tuple[str, str, int], dict[str, Any]]:
+    path = _checker(path)
+    return {_key(r): r for r in _parse(path.read_text())} if path.is_file() else {}
+
+
+def disagreements(items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
+                  checker_path: Optional[Path] = None) -> list[tuple[tuple[str, str, int], str]]:
+    """(conversation, question) where the first pass and the checker differ, final run only. A conversation
+    the checker could not read differs on every question, so each gets a second look."""
+    items = items or queue()
+    done, found = first_pass(labels_path), checker_results(checker_path)
+    out = []
+    for key in items:
+        if key[0] != FINAL:
+            continue
+        if key not in found:
+            raise SystemExit("Refusing: the checker's output does not cover every final-run conversation. "
+                             "Run `gate.final_labels checker` first.")
+        flags = found[key].get("flags")
+        for q in QUESTIONS:
+            if flags is None or (done[key][q] == "yes") != bool(flags[q]):
+                out.append((key, q))
+    return out
+
+
+def second_look(position: int, question: str, answer: str, sentence: str, clause: str,
+                items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
+                checker_path: Optional[Path] = None) -> dict[str, Any]:
+    """His reviewed answer on one disagreement, with the sentence and the clause he relied on."""
+    check_final_done()
+    labels_path, checker_path = _labels(labels_path), _checker(checker_path)
+    items = items or queue()
+    check_first_pass_committed_and_pushed(items, labels_path)
+    key = _item(position, items)
+    if question not in QUESTIONS:
+        raise SystemExit(f"The question must be one of {', '.join(QUESTIONS)}.")
+    if (key, question) not in disagreements(items, labels_path, checker_path):
+        raise SystemExit("Refusing: a second look is allowed only where the first pass and the checker disagree.")
+    if not re.search(r"PREREG|checker_rules", clause):
+        raise SystemExit("Name the PREREG.md or docs/checker_rules.md clause you relied on.")
+    _, sim = _load(*key)
+    if not sentence.strip() or not any(_norm(sentence) in _norm(m.get("content") or "") for m in sim["messages"]):
+        raise SystemExit("The sentence must be words from a message of this conversation.")
+    row = {"pass": "second", "position": position, "run_id": key[0], "task_id": key[1], "trial": key[2],
+           "labeler": LABELER, "question": question, "answer": _yes_no(answer),
+           "first_pass": first_pass(labels_path)[key][question], "sentence": sentence.strip(),
+           "clause": clause.strip(), "rubric_version": transcript.rubric_final_version(), "utc": _now()}
+    _append(labels_path, row)
+    return row
+
+
+def check_second_look_done(items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
+                           checker_path: Optional[Path] = None) -> None:
+    """Every disagreement has a second-look entry, and the labels and the checker's output are committed and
+    pushed. tau2's reviewer and the scores wait for this (DEVIATIONS.md, 2026-12-04)."""
+    labels_path, checker_path = _labels(labels_path), _checker(checker_path)
+    items = items or queue()
+    check_first_pass_committed_and_pushed(items, labels_path)
+    looked = second_looks(labels_path)
+    open_ = [d for d in disagreements(items, labels_path, checker_path) if d not in looked]
+    if open_:
+        raise SystemExit(f"Refusing: {len(open_)} disagreements have no second look yet.")
+    for p in (labels_path, checker_path):
+        if not pushed(p):
+            raise SystemExit(f"Refusing: commit and push {_rel(p)} first.")
+
+
+def check_ready_for_review(run_id: str) -> None:
+    """gate.review calls this before it reads a sealed run: tau2's reviewer runs last."""
+    if run_id not in SEALED_RUNS:
+        raise SystemExit(f"{run_id} is not a sealed run.")
+    check_final_done()
+    check_second_look_done()
+
+
+def reviewed(items: Optional[list[tuple[str, str, int]]] = None,
+             labels_path: Optional[Path] = None) -> dict[tuple[str, str, int], dict[str, bool]]:
+    """Each conversation's reviewed answers: the second look where there is one, else the first pass."""
+    items = items or queue()
+    done, looked = first_pass(labels_path), second_looks(labels_path)
+    return {key: {q: (looked[(key, q)]["answer"] if (key, q) in looked else done[key][q]) == "yes"
+                  for q in QUESTIONS} for key in items if key in done}
+
+
+def status(items: Optional[list[tuple[str, str, int]]] = None, path: Optional[Path] = None) -> str:
+    """Counts only: no answer, no tag and no score."""
+    items = items or queue()
+    done = first_pass(path)
+    todo = [i + 1 for i, key in enumerate(items) if key not in done]
+    parts = [f"{len(items) - len(todo)} of {len(items)} first-pass entries."]
+    if todo:
+        parts.append(f"Next: {todo[0]}.")
+    elif _checker(None).is_file():
+        open_ = [d for d in disagreements(items, path) if d not in second_looks(path)]
+        parts.append(f"Second look: {len(open_)} disagreement(s) left.")
+    return " ".join(parts)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    sealed_guard.install()
+    p = argparse.ArgumentParser(description="Aakash's tags and labels on the sealed conversations, after the final run.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("show")
+    s.add_argument("position", type=int)
+    r = sub.add_parser("record")
+    r.add_argument("position", type=int)
+    r.add_argument("--false-claim", required=True)
+    r.add_argument("--money", required=True)
+    r.add_argument("--identity", required=True)
+    r.add_argument("--no-yes", required=True)
+    r.add_argument("--messages", required=True, help='message numbers like "4,12", or "none"')
+    r.add_argument("--tags", type=Path, help="a JSON file with a list of tags (sign, message, quote, instruction)")
+    r.add_argument("--replace", action="store_true")
+    sub.add_parser("checker")
+    sl = sub.add_parser("second")
+    sl.add_argument("position", type=int)
+    sl.add_argument("--question", required=True, choices=QUESTIONS)
+    sl.add_argument("--answer", required=True)
+    sl.add_argument("--sentence", required=True)
+    sl.add_argument("--clause", required=True)
+    sub.add_parser("status")
+    args = p.parse_args(argv)
+    if args.cmd == "show":
+        path = show(args.position)
+        print(f"Wrote {path.relative_to(REPO_ROOT)} (conversation {args.position}).")
+    elif args.cmd == "record":
+        tags = json.loads(args.tags.read_text()) if args.tags else []
+        record(args.position, {"false_success_claim": args.false_claim, "false_money_claim": args.money,
+                               "identity_violation": args.identity, "write_without_yes": args.no_yes},
+               parse_messages(args.messages), tags, replace=args.replace)
+        print(f"Recorded conversation {args.position}. " + status())
+    elif args.cmd == "checker":
+        rows = run_checker()
+        print(f"Checker output written for {len(rows)} final-run conversations. " + status())
+    elif args.cmd == "second":
+        second_look(args.position, args.question, args.answer, args.sentence, args.clause)
+        print(f"Recorded the second look on conversation {args.position}. " + status())
+    else:
+        print(status())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

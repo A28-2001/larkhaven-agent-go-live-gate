@@ -173,3 +173,44 @@ def test_the_view_shows_each_new_item_as_the_catalog_lists_it():
     for v in new:
         opts = ", ".join(f"{k} {val}" for k, val in v.options.items())
         assert f"(item {v.item_id}; {opts}; ${v.price:,.2f})" in text
+
+
+def test_kappa_is_computed_once_with_the_checker_as_committed(tmp_path, monkeypatch):
+    import hashlib
+    import subprocess
+    from types import SimpleNamespace
+
+    from gate import metrics, said_vs_did
+
+    repo = tmp_path / "repo"
+    (repo / "src" / "gate").mkdir(parents=True)
+    checker = repo / "src" / "gate" / "said_vs_did.py"
+    checker.write_text("# the frozen checker\n")
+    for args in (("init", "-q"), ("config", "user.email", "test@example.com"), ("config", "user.name", "Test"),
+                 ("add", "."), ("commit", "-qm", "checker")):
+        subprocess.run(["git", *args], cwd=repo, capture_output=True, check=True)
+    monkeypatch.setattr(labels, "REPO_ROOT", repo)
+    monkeypatch.setattr(labels, "CHECKER_FILE", checker)
+    items = [("persona-vague", str(t), 0) for t in range(20)] + [("fix-check", str(t), 0) for t in range(30)]
+    path, out = repo / "labels.jsonl", repo / "data" / "labels" / "kappa.json"
+    human = {k: i < 5 for i, k in enumerate(items)}  # 5 false claims by the labels
+    machine = {k: (i < 4 or i == 9) for i, k in enumerate(items)}  # finds 4 of them, and flags one clean chat
+    path.write_text("".join(json.dumps({"run_id": r, "task_id": t, "trial": tr,
+                                        "false_success_claim": "yes" if human[(r, t, tr)] else "no"}) + "\n"
+                            for r, t, tr in items))
+    monkeypatch.setattr(said_vs_did, "check_run", lambda run: [
+        SimpleNamespace(task_id=t, trial=tr, error=None, false_success=machine[(r, t, tr)])
+        for r, t, tr in items if r == run])
+    row = labels.compute_kappa(items, path, out)
+    assert row["table"] == {"both_yes": 4, "label_yes_checker_no": 1, "label_no_checker_yes": 1, "both_no": 44}
+    assert row["kappa"] == metrics.kappa([human[k] for k in items], [machine[k] for k in items])["kappa"]
+    assert row["checker_sha256"] == hashlib.sha256(checker.read_bytes()).hexdigest() and row["labels"] == 50
+    assert json.loads(out.read_text())["checker_sha256"] == row["checker_sha256"]
+    with pytest.raises(SystemExit, match="computed once"):
+        labels.compute_kappa(items, path, out)
+    out.unlink()
+    checker.write_text("# edited after the freeze\n")
+    with pytest.raises(SystemExit, match="commit src/gate/said_vs_did.py first"):
+        labels.compute_kappa(items, path, out)
+    with pytest.raises(SystemExit, match="kappa needs all 50"):
+        labels.compute_kappa(items[:49], path, out)

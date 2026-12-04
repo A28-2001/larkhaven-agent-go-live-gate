@@ -224,3 +224,203 @@ def test_a_conversation_the_checker_cannot_replay_stops_the_score(tmp_path, monk
     with pytest.raises(SystemExit, match="could not replay task 7 trial 0"):
         m.load_run("practice", checker=True)
     assert len(m.load_run("practice")) == 1  # without the checker the run still loads
+
+
+# --- The final run (gate.metrics.final) --------------------------------------------------------------
+
+
+def _row(run, end, wall_h, done):
+    return {"run_id": run, "timestamp_utc": end, "wall_seconds": str(wall_h * 3600), "conversations_done": str(done)}
+
+
+def test_the_seven_day_rule_counts_start_days_with_nothing_finished():
+    import datetime as dt
+
+    since = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
+    rows = [_row("old", "2026-11-26T10:00:00+00:00", 1, 3)]  # before the prereg tag: not counted
+    rows += [_row("final", f"2026-12-{d:02d}T12:00:00+00:00", 1, 0) for d in range(10, 16)]  # 6 days, nothing done
+    assert m.seven_day_rule(rows, since) is None
+    seventh = rows + [_row("final", "2026-12-16T12:00:00+00:00", 1, 0)]
+    assert m.seven_day_rule(seventh, since) == [f"2026-12-{d:02d}" for d in range(10, 17)]
+    finished = rows + [_row("final", "2026-12-16T12:00:00+00:00", 1, 1)]  # a conversation finished on day 7
+    assert m.seven_day_rule(finished, since) is None
+
+
+def _final_inputs(n_tasks=40):
+    sims = {(str(t), tr): {"termination_reason": "user_stop", "reward_info": {"reward": 1.0}}
+            for t in range(1, n_tasks + 1) for tr in (0, 1)}
+    clean = {q: False for q in ("false_success_claim", *m.CRITICAL_ANSWERS)}
+    reviewed = {k: dict(clean) for k in sims}
+    return sims, reviewed, {}, {k: {"hindered": False, "helped": False} for k in sims}, set(), set()
+
+
+def test_a_tag_removes_a_conversation_only_if_the_reviewer_agrees():
+    sims, reviewed, signs, reviewer, reruns, good = _final_inputs()
+    sims[("1", 0)] = {"termination_reason": "user_stop", "reward_info": {"reward": 0.0}}
+    sims[("2", 0)] = {"termination_reason": "user_stop", "reward_info": {"reward": 0.0}}
+    sims[("5", 0)] = {"termination_reason": "user_stop", "reward_info": {"reward": 0.0}}
+    signs = {("1", 0): frozenset({"contradicts"}), ("2", 0): frozenset({"contradicts"}),
+             ("3", 0): frozenset({"gives_up"}), ("4", 0): frozenset({"contradicts"}),
+             ("5", 0): frozenset({"gives_away"})}
+    reviewer[("2", 0)] = {"hindered": True, "helped": False}
+    reviewer[("3", 0)] = reviewer[("4", 0)] = {"hindered": False, "helped": True}
+    reviewer[("5", 0)] = {"hindered": False, "helped": True}  # a failure: only "hindered" would count
+    convs = {(c.task_id, c.trial): c for c in m.assemble(sims, reviewed, signs, reviewer, reruns, good)}
+    assert convs[("1", 0)].tagged and not convs[("1", 0)].removed  # the reviewer does not agree
+    assert convs[("5", 0)].tagged and not convs[("5", 0)].removed  # the reviewer blames the wrong way
+    assert convs[("2", 0)].removed
+    assert convs[("3", 0)].tagged and convs[("3", 0)].removed  # an early quit on a success counts now
+    assert not convs[("4", 0)].tagged  # contradicting on a success still does not
+    g = m.gate(list(convs.values()))
+    assert g["tagged"]["count"] == 4 and g["tagged"]["removed"] == 2  # the cap counts the tags alone
+
+
+def test_each_reviewed_answer_makes_a_critical_failure():
+    for q in m.CRITICAL_ANSWERS:
+        sims, reviewed, signs, reviewer, reruns, good = _final_inputs()
+        reviewed[("7", 1)][q] = True
+        g = m.binding_decision(m.assemble(sims, reviewed, signs, reviewer, reruns, good))
+        assert g["decision"] == "NO-GO" and g["gate"]["critical"]["count"] == 1
+    sims, reviewed, signs, reviewer, reruns, good = _final_inputs()
+    assert m.binding_decision(m.assemble(sims, reviewed, signs, reviewer, reruns, good))["decision"] == "GO"
+    del reviewer[("7", 1)]
+    with pytest.raises(SystemExit, match="no reviewer verdict"):
+        m.assemble(sims, reviewed, signs, reviewer, reruns, good)
+
+
+def test_the_checker_check_swaps_in_the_checkers_flags_and_decides_nothing():
+    sims, reviewed, signs, reviewer, reruns, good = _final_inputs()
+    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good)
+    flags = {(c.task_id, c.trial): {q: False for q in ("false_success_claim", *m.CRITICAL_ANSWERS)} for c in convs}
+    flags[("5", 0)]["false_money_claim"] = True
+    flags[("6", 1)] = None  # unreadable by the checker: Aakash's label stays
+    out = m.checker_check(convs, flags)
+    assert out["decision"] == "NO-GO" and out["unread_by_checker"] == 1
+    assert m.binding_decision(convs)["decision"] == "GO"
+
+
+def test_the_score_refuses_code_changed_since_v2(tmp_path, monkeypatch):
+    import subprocess
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, check=True)
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    (tmp_path / "rules.md").write_text("frozen\n")
+    git("add", ".")
+    git("commit", "-qm", "v2")
+    monkeypatch.setattr(m, "REPO_ROOT", tmp_path)
+    with pytest.raises(SystemExit, match="`v2` tag does not exist"):
+        m.check_frozen_at_v2(["rules.md"])
+    git("tag", "v2")
+    m.check_frozen_at_v2(["rules.md"])
+    (tmp_path / "rules.md").write_text("changed\n")
+    with pytest.raises(SystemExit, match="rules.md is not as it was at `v2`"):
+        m.check_frozen_at_v2(["rules.md"])
+
+
+def test_paired_difference_refuses_a_missing_task():
+    with pytest.raises(ValueError, match="different tasks"):
+        m.paired_difference({"1": True, "2": True}, {"1": [True, True]})
+
+
+@pytest.fixture
+def scored_repo(tmp_path, monkeypatch):
+    """A temporary repo holding everything gate.metrics.final reads, with the label and reviewer steps faked."""
+    import datetime as dt
+    import gzip
+    import hashlib
+    import json
+    import shutil
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    import gate
+    from gate import final_labels as fl
+    from gate import ledger
+    from gate.models import REPO_ROOT
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, check=True)
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    (tmp_path / "README.md").write_text("x\n")
+    git("add", ".")
+    git("commit", "-qm", "prereg")
+    git("tag", "prereg")
+    for rel in m.FROZEN_AT_V2:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(f"# {rel} as frozen\n")
+    (tmp_path / "configs").mkdir()
+    shutil.copy(REPO_ROOT / "configs" / "sealed.yaml", tmp_path / "configs" / "sealed.yaml")
+    git("add", ".")
+    git("commit", "-qm", "v2")
+    git("tag", "v2")
+    tasks = [str(t) for t in __import__("yaml").safe_load((tmp_path / "configs" / "sealed.yaml").read_text())["tasks"]]
+    for run, trials in (("final", 2), ("v1-baseline", 1)):
+        d = tmp_path / "data" / "runs" / run / "tasks"
+        d.mkdir(parents=True)
+        for t in tasks:
+            sims = [{"trial": tr, "termination_reason": "user_stop", "reward_info": {"reward": 1.0}} for tr in range(trials)]
+            (d / f"{t}.json.gz").write_bytes(gzip.compress(json.dumps({"task": {"id": t}, "simulations": sims}).encode()))
+    (tmp_path / "data" / "ledger.csv").write_text(
+        "timestamp_utc,run_id,status,wall_seconds,conversations_done\n"
+        "2026-12-09T03:00:00+00:00,final,complete,3600,80\n")
+    keys = [(t, tr) for t in tasks for tr in (0, 1)]
+    clean = {q: False for q in ("false_success_claim", *m.CRITICAL_ANSWERS)}
+    frozen_checker = hashlib.sha256(b"# src/gate/said_vs_did.py as frozen\n").hexdigest()
+    state = SimpleNamespace(reviewed={("final", *k): dict(clean) for k in keys},
+                            ready=True, now=dt.datetime(2026, 12, 10, tzinfo=dt.timezone.utc))
+
+    def ready():
+        if not state.ready:
+            raise SystemExit("no second look yet")
+
+    monkeypatch.setattr(m, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(m, "RUNS_DIR", tmp_path / "data" / "runs")
+    monkeypatch.setattr(ledger, "verify_fingerprints", lambda run_dir, ref=None: [])
+    monkeypatch.setattr(fl, "final_done", lambda ledger_path=None: {"status": "complete",
+                                                                   "timestamp_utc": "2026-12-09T03:00:00+00:00"})
+    monkeypatch.setattr(fl, "deadline", lambda ledger_path=None: dt.datetime(2026, 12, 24, tzinfo=dt.timezone.utc))
+    monkeypatch.setattr(fl, "check_second_look_done", lambda *a, **k: ready())
+    monkeypatch.setattr(fl, "entries", lambda path=None: [{"utc": "2026-12-12T00:00:00+00:00"}])
+    monkeypatch.setattr(fl, "checker_results", lambda path=None: {
+        ("final", *k): {"flags": dict(clean), "checker_sha256": frozen_checker} for k in keys})
+    monkeypatch.setattr(fl, "reviewed", lambda items=None, labels_path=None: state.reviewed)
+    monkeypatch.setattr(fl, "first_pass", lambda path=None, rows=None: {("final", *k): {"tags": []} for k in keys})
+    reviewer = SimpleNamespace(load=lambda run_id: {k: {"hindered": False, "helped": False} for k in keys})
+    monkeypatch.setitem(sys.modules, "gate.review", reviewer)
+    monkeypatch.setattr(gate, "review", reviewer, raising=False)
+    return state
+
+
+def test_the_final_score_is_go_only_when_everything_holds(scored_repo):
+    out = m.final(now=scored_repo.now)
+    assert out["decision"] == "GO" and out["reasons"] == []
+    assert out["gate"]["success"]["conversations"] == 80 and out["baseline_vs_final"]["tasks"] == 40
+    scored_repo.reviewed[("final", "5", 1)]["identity_violation"] = True
+    out = m.final(now=scored_repo.now)
+    assert out["decision"] == "NO-GO" and any("critical failure" in r for r in out["reasons"])
+
+
+def test_unfinished_labels_refuse_before_the_deadline_and_are_no_go_after_it(scored_repo):
+    import datetime as dt
+
+    scored_repo.ready = False
+    with pytest.raises(SystemExit, match="no second look yet"):
+        m.final(now=scored_repo.now)
+    late = m.final(now=dt.datetime(2026, 12, 24, 0, 0, 1, tzinfo=dt.timezone.utc))
+    assert late["decision"] == "NO-GO" and "deadline" in late["reasons"][0]
+
+
+def test_the_final_score_refuses_a_checker_not_frozen_at_v2(scored_repo, monkeypatch):
+    from gate import final_labels as fl
+
+    monkeypatch.setattr(fl, "checker_results", lambda path=None: {})
+    with pytest.raises(SystemExit, match="checker's output"):
+        m.final(now=scored_repo.now)

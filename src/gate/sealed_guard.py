@@ -12,11 +12,19 @@ the judge, the labels) calls it first, and tests/conftest.py calls it for every 
 
 The sealed folders are found when install() runs. A folder sealed later in the same process is not
 covered: no analysis process starts a sealed run.
+
+After the final run, the guard opens in two steps, the order DEVIATIONS.md (2026-12-04) sets, and it
+works out its step when install() runs:
+1. Once the final run is done, a sealed run's conversation files (tasks/<id>.json.gz) may be read, for
+   Aakash's labels and tags and then the checker. Its per-task scores and logs stay refused.
+2. Once his first pass and second look are committed and pushed, every file of a sealed run may be read,
+   so the scores can be opened (gate.metrics final). The backup folder and console logs stay refused.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -29,6 +37,8 @@ BACKUP_ENV = "SEALED_BACKUP_DIR"
 _roots: list[tuple[str, bool]] = []  # (absolute folder, whether the whole folder is refused)
 _public: tuple[str, ...] = ()
 _installed = False
+_stage = 0  # 0 sealed, 1 conversations readable, 2 every file readable (see the module docstring)
+CONVERSATION_FILE = re.compile(r"tasks/\d+\.json\.gz")
 # Every refused open, as (absolute folder, path inside it). Code that swallows the PermissionError
 # still leaves a trace here, so tests can fail on it.
 refused: list[tuple[str, str]] = []
@@ -63,7 +73,8 @@ def _check(path: Any) -> None:
     for root, whole in _roots:
         if p == root or p.startswith(root + os.sep):
             rel = os.path.relpath(p, root)
-            if whole or rel not in _public:
+            opened = _stage >= 2 or (_stage >= 1 and CONVERSATION_FILE.fullmatch(rel.replace(os.sep, "/")))
+            if whole or (rel not in _public and not opened):
                 refused.append((root, rel))
                 raise PermissionError(f"Refusing to open {rel!r} in sealed folder {os.path.basename(root)!r}: "
                                       "it stays sealed until the final run is done (PREREG.md section 3).")
@@ -74,12 +85,27 @@ def _hook(event: str, args: tuple) -> None:
         _check(args[0])
 
 
+def stage() -> int:
+    """How far the sealed runs are open: 0, 1 or 2 (see the module docstring)."""
+    from gate import final_labels
+
+    row = final_labels.final_done()
+    if row is None or any(m in row["status"] for m in final_labels.VOID_MARKS):
+        return 0
+    try:
+        final_labels.check_second_look_done()
+    except SystemExit:
+        return 1
+    return 2
+
+
 def install(runs_dir: Optional[Path] = None) -> list[str]:
     """Guard every sealed run folder, and the backup folder. Returns the guarded folders' names."""
-    global _installed, _public
+    global _installed, _public, _stage
     from gate.runner import SEALED_PUBLIC
 
     _public = tuple(SEALED_PUBLIC)
+    _stage = stage()
     dirs = sealed_run_dirs(runs_dir)
     found = [(os.path.abspath(d), False) for d in dirs]
     # A console log kept next to a sealed run folder (data/runs/<run>-console.log) may show what the run

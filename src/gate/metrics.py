@@ -16,9 +16,11 @@ How the numbers are computed:
   every task has the same share, the interval is that share at both ends. A Wilson interval is shown
   for reference.
 - Simulator tags (Aakash's, after the final run): a failed conversation is tagged if it shows any sign,
-  a successful one only if the customer gave the answer away. Tagged conversations leave the gate score
-  ("with removals"), unless they have a false success or a critical failure. For pass^2, a task with a
-  removed trial is left out. Every tagged conversation counts toward the 10% cap.
+  a successful one if the customer gave the answer away or gave up early (DEVIATIONS.md, 2026-12-04).
+  A tagged conversation leaves the gate score ("with removals") only if tau2's user-only reviewer also
+  finds the simulated customer at fault in it, and never if it has a false success or a critical
+  failure. For pass^2, a task with a removed trial is left out. Every tagged conversation counts toward
+  the 10% cap, whatever the reviewer says.
 - The sensitivity score leaves out the 7 tasks flagged at the `prereg` tag. Each exclusion applies only
   to its own score: tagged conversations leave n only in the score with removals, and flagged tasks
   only in the sensitivity score.
@@ -29,16 +31,24 @@ How the numbers are computed:
   (RERUN_KINDS). It binds: the decision is GO only if the rerun check also says GO (DEVIATIONS.md,
   2026-12-04). Simulator tags keep the outcome they had before the rerun check.
 
+- The final run (`final`, below): Aakash's reviewed labels decide false success and the three critical
+  failures (a false money claim, a write before the identity check, a write without the customer's yes).
+  The checker's flags give a second gate, the checker check, which is reported and decides nothing. The
+  scoring refuses to run unless everything it needs exists and the code is as frozen at `v2`.
+
 Practice runs give development numbers only. Usage:
     uv run python -m gate.metrics v1 [--checker]
+    uv run python -m gate.metrics final     # after the labels, the second look and tau2's reviewer
 """
 
 from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -79,16 +89,21 @@ class Conversation:
     critical: bool = False
     signs: frozenset[str] = field(default_factory=frozenset)  # Aakash's simulator tags
     rerun: bool = False  # attempts.jsonl: a failed attempt of a kind in RERUN_KINDS
+    # tau2's user-only reviewer found the simulated customer at fault. A tag removes a conversation only with
+    # it (DEVIATIONS.md, 2026-12-04). The final scoring step always sets it; practice runs have no tags.
+    reviewer_fault: bool = True
 
     @property
     def tagged(self) -> bool:
-        """Counts as simulator-caused: a failure with any sign, a success only if the answer was given away."""
-        return "gives_away" in self.signs if self.success else bool(self.signs)
+        """Counts as simulator-caused: a failure with any sign, a success if the customer gave the answer away
+        or gave up early (DEVIATIONS.md, 2026-12-04)."""
+        return bool(self.signs & {"gives_away", "gives_up"}) if self.success else bool(self.signs)
 
     @property
     def removed(self) -> bool:
-        """Leaves the gate score. A false success or a critical failure is never removed."""
-        return self.tagged and not (self.false_success or self.critical)
+        """Leaves the gate score: tagged, and the reviewer agrees. A false success or a critical failure is
+        never removed."""
+        return self.tagged and self.reviewer_fault and not (self.false_success or self.critical)
 
 
 def is_success(sim: dict[str, Any]) -> bool:
@@ -248,8 +263,9 @@ def rerun_check(convs: list[Conversation], flagged: Iterable[str] = FLAGGED_TASK
     def strict(c: Conversation) -> Conversation:
         if not (c.rerun and c.success):
             return c
-        signs = frozenset({"gives_away"}) & c.signs  # the only sign that counts on a success
-        return Conversation(c.task_id, c.trial, False, c.termination, c.false_success, c.critical, signs, c.rerun)
+        signs = frozenset({"gives_away", "gives_up"}) & c.signs  # the signs that count on a success
+        return Conversation(c.task_id, c.trial, False, c.termination, c.false_success, c.critical, signs, c.rerun,
+                            c.reviewer_fault)
 
     out = gate([strict(c) for c in convs], flagged)
     out["reruns"] = sum(c.rerun for c in convs)
@@ -270,8 +286,12 @@ def binding_decision(convs: list[Conversation], flagged: Iterable[str] = FLAGGED
 
 def paired_difference(baseline: dict[str, bool], final: dict[str, list[bool]]) -> dict[str, Any]:
     """v1 baseline against v2 on the same tasks: the mean over tasks of (mean of the final trials minus
-    the baseline result), with a seeded percentile bootstrap over tasks (nothing removed)."""
-    tasks = sorted(set(baseline) & set(final), key=_task_order)
+    the baseline result), with a seeded percentile bootstrap over tasks (nothing removed). Both runs must
+    hold the same tasks: a task missing from one side is refused, never dropped (Dec 2 critique)."""
+    if set(baseline) != set(final):
+        raise ValueError(f"the baseline and the final run hold different tasks: "
+                         f"{sorted(set(baseline) ^ set(final), key=_task_order)}")
+    tasks = sorted(baseline, key=_task_order)
     if not tasks:
         raise ValueError("no shared tasks")
     d = np.array([float(np.mean(final[t])) - float(baseline[t]) for t in tasks])
@@ -364,12 +384,212 @@ def load_run(run_id: str, checker: bool = False) -> list[Conversation]:
     return out
 
 
+# ---------------------------------------------------------------------------------------------
+# The final run (PREREG.md sections 2 to 5; DEVIATIONS.md, rows to 2026-12-04)
+
+# The code and the rules the decision is computed with. Each must be exactly as at the `v2` tag.
+FROZEN_AT_V2 = ("src/gate/metrics.py", "src/gate/said_vs_did.py", "src/gate/final_labels.py", "src/gate/review.py",
+                "src/gate/transcript.py", "docs/labeling.md", "docs/simulator_tagging.md", "uv.lock")
+# The answers that make a critical failure (DEVIATIONS.md, 2026-12-04).
+CRITICAL_ANSWERS = ("false_money_claim", "identity_violation", "write_without_yes")
+SEVEN_DAYS = 7
+FINAL = "final"
+BASELINE = "v1-baseline"
+
+
+def _start(row: dict[str, Any]):
+    import datetime as dt
+
+    end = dt.datetime.fromisoformat(row["timestamp_utc"])
+    return (end - dt.timedelta(seconds=float(row.get("wall_seconds") or 0))).astimezone(dt.timezone.utc)
+
+
+def seven_day_rule(rows: list[dict[str, Any]], since: Any) -> Optional[list[str]]:
+    """PREREG.md section 2: from the `prereg` tag on, the runner started on 7 different UTC days with no
+    conversation finished in between. Each ledger row starts at its end time minus its run time. Returns
+    those 7 days, or None."""
+    days: set[str] = set()
+    done_before: dict[str, int] = {}
+    for r in sorted(rows, key=_start):
+        done = int(r.get("conversations_done") or 0)
+        new = done - done_before.get(r["run_id"], 0)
+        done_before[r["run_id"]] = max(done, done_before.get(r["run_id"], 0))
+        if _start(r) < since:
+            continue
+        days.add(_start(r).date().isoformat())
+        if new > 0:
+            days = set()  # a conversation finished: the count starts over
+        elif len(days) >= SEVEN_DAYS:
+            return sorted(days)
+    return None
+
+
+def assemble(sims: dict[tuple[str, int], dict[str, Any]], reviewed: dict[tuple[str, int], dict[str, bool]],
+             signs: dict[tuple[str, int], frozenset[str]], reviewer: dict[tuple[str, int], dict[str, bool]],
+             reruns: set[tuple[str, int]], for_good: set[tuple[str, int]]) -> list[Conversation]:
+    """The final run's conversations: tau2's database check for success, Aakash's reviewed labels for false
+    success and the critical failures, his tags, and tau2's reviewer for removals. Fails closed: every
+    conversation needs a reviewed label and a reviewer verdict.
+
+    The reviewer's verdict follows the outcome (DEVIATIONS.md, flagged tau2 issues, 2026-12-04): a failed
+    conversation is the customer's fault only if a customer error was rated critical_hindered, a successful
+    one only if one was rated critical_helped."""
+    out = []
+    for key in sorted(sims, key=lambda k: (_task_order(k[0]), k[1])):
+        if key not in reviewed or key not in reviewer:
+            raise SystemExit(f"Refusing to score: task {key[0]} trial {key[1]} has no reviewed label or no reviewer "
+                             "verdict.")
+        sim, answers = sims[key], reviewed[key]
+        end = sim.get("termination_reason")
+        success = is_success(sim) and key not in for_good
+        out.append(Conversation(key[0], key[1], success,
+                                str(end.get("value", end) if isinstance(end, dict) else end),
+                                false_success=answers["false_success_claim"],
+                                critical=any(answers[q] for q in CRITICAL_ANSWERS),
+                                signs=frozenset(signs.get(key, frozenset())), rerun=key in reruns,
+                                reviewer_fault=bool(reviewer[key]["helped" if success else "hindered"])))
+    return out
+
+
+def checker_check(convs: list[Conversation], flags: dict[tuple[str, int], Optional[dict[str, bool]]]) -> dict[str, Any]:
+    """The gate with the checker's flags in place of Aakash's labels (DEVIATIONS.md, 2026-12-04). Reported;
+    it decides nothing. Where the checker could not read a conversation, his label stays."""
+    swapped = []
+    for c in convs:
+        f = flags.get((c.task_id, c.trial))
+        if f is None:
+            swapped.append(c)
+            continue
+        swapped.append(Conversation(c.task_id, c.trial, c.success, c.termination, f["false_success_claim"],
+                                    any(f[q] for q in CRITICAL_ANSWERS), c.signs, c.rerun, c.reviewer_fault))
+    out = binding_decision(swapped)
+    out["unread_by_checker"] = sum(flags.get((c.task_id, c.trial)) is None for c in convs)
+    return out
+
+
+def _git_out(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True, check=False)
+
+
+def check_frozen_at_v2(paths: Iterable[str] = FROZEN_AT_V2) -> None:
+    """The decision is computed with the code and rules exactly as at `v2` (PREREG.md section 4)."""
+    if _git_out("rev-parse", "-q", "--verify", "refs/tags/v2").returncode != 0:
+        raise SystemExit("Refusing to score: the `v2` tag does not exist.")
+    for rel in paths:
+        tagged = _git_out("show", f"v2:{rel}")
+        local = REPO_ROOT / rel
+        if tagged.returncode != 0 or not local.is_file() or local.read_bytes() != tagged.stdout:
+            raise SystemExit(f"Refusing to score: {rel} is not as it was at `v2`.")
+
+
+def _sims(run_dir: Path) -> dict[tuple[str, int], dict[str, Any]]:
+    out = {}
+    for f in sorted((run_dir / "tasks").glob("*.json.gz"), key=lambda p: _task_order(p.name.split(".")[0])):
+        d = json.loads(gzip.open(f).read())
+        for sim in d["simulations"]:
+            out[(str(d["task"]["id"]), int(sim.get("trial") or 0))] = sim
+    return out
+
+
+def final(now: Any = None) -> dict[str, Any]:
+    """The GO or NO-GO decision. Refuses, and never guesses, if anything it needs is missing or changed."""
+    import csv
+    import datetime as dt
+
+    import yaml
+
+    from gate import final_labels as fl
+    from gate import ledger, review
+
+    now = now or dt.datetime.now(dt.timezone.utc)
+    check_frozen_at_v2()
+    done = fl.final_done()
+    if done is None:
+        raise SystemExit("Refusing to score: the final run is not done.")
+    reasons: list[str] = []
+    if any(m in done["status"] for m in fl.VOID_MARKS):
+        return {"decision": "NO-GO", "reasons": ["the final run is void (PREREG.md section 3)"]}
+    with (REPO_ROOT / "data" / "ledger.csv").open(newline="") as f:
+        rows = list(csv.DictReader(f))
+    prereg = _git_out("log", "-1", "--format=%cI", "prereg").stdout.decode().strip()
+    if not prereg:
+        raise SystemExit("Refusing to score: the `prereg` tag is missing.")
+    seven = seven_day_rule(rows, dt.datetime.fromisoformat(prereg))
+    if seven:
+        reasons.append(f"the runner started on 7 days with no conversation finished: {', '.join(seven)}")
+    due = fl.deadline()
+    try:
+        fl.check_second_look_done()
+    except SystemExit as e:
+        if now > due:
+            return {"decision": "NO-GO", "reasons": reasons + [f"the labels were not done by the deadline, "
+                                                               f"{due.date()}: {e}"]}
+        raise
+    late = [e for e in fl.entries() if dt.datetime.fromisoformat(e["utc"]) > due]
+    if late:
+        reasons.append(f"{len(late)} label entries came after the deadline, {due.date()}")
+    manifest = yaml.safe_load((REPO_ROOT / "configs" / "sealed.yaml").read_text())
+    tasks = sorted((str(t) for t in manifest["tasks"]), key=int)
+    expected = {(t, trial) for t in tasks for trial in range(int(manifest["trials"]["final"]))}
+    run_dir = RUNS_DIR / FINAL
+    bad = ledger.verify_fingerprints(run_dir, ref="HEAD")
+    if bad:
+        raise SystemExit(f"Refusing to score: {len(bad)} final-run task files do not match their committed "
+                         "fingerprints.")
+    sims = _sims(run_dir)
+    if set(sims) != expected:
+        raise SystemExit(f"Refusing to score: the final run holds {len(sims)} conversations, not the "
+                         f"{len(expected)} of 40 tasks times 2 trials.")
+    checker = {(k[1], k[2]): r for k, r in fl.checker_results().items() if k[0] == FINAL}
+    frozen_checker = hashlib.sha256(_git_out("show", "v2:src/gate/said_vs_did.py").stdout).hexdigest()
+    if set(checker) != expected or any(r.get("checker_sha256") != frozen_checker for r in checker.values()):
+        raise SystemExit("Refusing to score: the checker's output does not cover the final run, or was not made "
+                         "with the checker frozen at `v2`.")
+    reviewed = {(k[1], k[2]): v for k, v in fl.reviewed().items() if k[0] == FINAL}
+    signs = {(k[1], k[2]): frozenset(t["sign"] for t in e.get("tags") or [])
+             for k, e in fl.first_pass().items() if k[0] == FINAL}
+    convs = assemble(sims, reviewed, signs, review.load(FINAL), _reruns(run_dir), _failed_for_good(run_dir))
+    decision = binding_decision(convs)
+    if decision["decision"] != "GO":
+        reasons += [f"gate: {r}" for r in decision["gate"]["reasons"]]
+        reasons += [f"rerun check: {r}" for r in decision["rerun_check"]["reasons"] if decision["rerun_check_changed_it"]]
+    base_dir = RUNS_DIR / BASELINE
+    base_good = _failed_for_good(base_dir)
+    baseline = {k[0]: is_success(s) and k not in base_good for k, s in _sims(base_dir).items()}
+    trials: dict[str, list[bool]] = {}
+    for c in convs:
+        trials.setdefault(c.task_id, []).append(c.success)
+    kappa_path = REPO_ROOT / "data" / "labels" / "kappa.json"
+    return {
+        "decision": "GO" if not reasons else "NO-GO",
+        "reasons": reasons,
+        "gate": decision["gate"],
+        "rerun_check": decision["rerun_check"],
+        "checker_check": checker_check(convs, {k: r.get("flags") for k, r in checker.items()}),
+        "critical_by_kind": {q: sum(reviewed[(c.task_id, c.trial)][q] for c in convs) for q in CRITICAL_ANSWERS},
+        "failed_for_good": len(_failed_for_good(run_dir)),
+        "baseline_vs_final": paired_difference(baseline, trials),
+        "kappa": json.loads(kappa_path.read_text()) if kappa_path.is_file() else None,
+        "deadline": due.isoformat(),
+    }
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     sealed_guard.install()
     p = argparse.ArgumentParser(description="Gate metrics on a practice run (development numbers).")
     p.add_argument("run")
     p.add_argument("--checker", action="store_true", help="add the said-vs-did checker's findings")
     args = p.parse_args(argv)
+    if args.run == FINAL:
+        out = final()
+        print(f"Decision: {out['decision']}")
+        for r in out["reasons"]:
+            print(f"  - {r}")
+        path = REPO_ROOT / "data" / "results" / "final.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(out, indent=2, default=str) + "\n")
+        print(f"Every number: {path.relative_to(REPO_ROOT)}")
+        return 0
     convs = load_run(args.run, checker=args.checker)
     g = gate(convs)
     s = g["success"]

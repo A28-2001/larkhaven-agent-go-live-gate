@@ -215,7 +215,7 @@ def plan(run_id: str) -> dict[str, Any]:
 
     lim = limits()
     sizes, compacted, cut = [], 0, 0
-    for task, sim in conversations(run_id):
+    for task, sim in conversations(run_id, reader="judge"):
         _, view, n = build(task, sim, lim["tpm"])
         sizes.append(n + ANSWER_TOKENS)
         compacted += view["compacted"]
@@ -242,7 +242,7 @@ def run(run_id: str, complete: Optional[Callable[..., Any]] = None, sleep: Calla
     done, used = _done(out_path)
     stats: dict[str, Any] = {"judged": 0, "skipped": 0, "failed": 0, "stopped_for_daily_limit": 0}
     last = 0.0
-    for task, sim in conversations(run_id):
+    for task, sim in conversations(run_id, reader="judge"):
         key = (str(task.get("id")), int(sim.get("trial") or 0))
         if key in done:
             stats["skipped"] += 1

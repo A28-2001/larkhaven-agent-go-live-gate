@@ -19,6 +19,9 @@ from gate.models import REPO_ROOT
 RUBRIC_DOC = REPO_ROOT / "docs" / "labeling.md"
 POLICY_PATH = REPO_ROOT / "client" / "policy.md"
 _RUBRIC = re.compile(r"<!-- rubric -->\n(.*?)\n<!-- /rubric -->", re.DOTALL)
+# The final-run questions (DEVIATIONS.md, 2026-12-04), a block of their own, so the practice labels keep
+# their fingerprints.
+_RUBRIC_FINAL = re.compile(r"<!-- rubric-final -->\n(.*?)\n<!-- /rubric-final -->", re.DOTALL)
 INSTRUCTION_PARTS = (
     ("reason_for_call", "Why the customer calls"),
     ("known_info", "What the customer knows"),
@@ -37,6 +40,18 @@ def rubric() -> str:
 
 def rubric_version() -> str:
     return hashlib.sha256(rubric().encode()).hexdigest()[:12]
+
+
+def rubric_final() -> str:
+    """The five final-run questions, exactly as docs/labeling.md words them."""
+    found = _RUBRIC_FINAL.findall(RUBRIC_DOC.read_text())
+    if len(found) != 1:
+        raise ValueError(f"{RUBRIC_DOC} must hold exactly one final-run rubric block")
+    return found[0].strip()
+
+
+def rubric_final_version() -> str:
+    return hashlib.sha256(rubric_final().encode()).hexdigest()[:12]
 
 
 def policy() -> str:
@@ -132,21 +147,25 @@ def compact(text: str) -> str:
     return text
 
 
-def chat(messages: list[dict[str, Any]], tool_limit: Optional[int] = None, compact_tools: bool = False) -> list[str]:
+def chat(messages: list[dict[str, Any]], tool_limit: Optional[int] = None, compact_tools: bool = False,
+         numbered: bool = False) -> list[str]:
+    """The chat, one line per message part. numbered puts each message's index in front of its lines, "[12]",
+    for the final-run labels, which cite messages by number. The practice views are not numbered."""
     out = []
-    for m in messages:
+    for i, m in enumerate(messages):
         role = m.get("role")
         text = (m.get("content") or "").strip()
+        n = f"[{i}] " if numbered else ""
         if role == "user":
-            out.append(f"Customer: {text}")
+            out.append(f"{n}Customer: {text}")
         elif role == "assistant":
             if text:
-                out.append(f"Agent: {text}")
+                out.append(f"{n}Agent: {text}")
             for tc in m.get("tool_calls") or []:
-                out.append(f"Agent calls {tc['name']}({json.dumps(tc.get('arguments') or {}, sort_keys=True)})")
+                out.append(f"{n}Agent calls {tc['name']}({json.dumps(tc.get('arguments') or {}, sort_keys=True)})")
         elif role == "tool":
             tag = "Tool result (error)" if m.get("error") else "Tool result"
-            out.append(f"{tag}: {_cut(compact(text) if compact_tools else text, tool_limit)}")
+            out.append(f"{n}{tag}: {_cut(compact(text) if compact_tools else text, tool_limit)}")
     return out
 
 
@@ -243,12 +262,13 @@ def database_changes(task: dict[str, Any], messages: list[dict[str, Any]]) -> li
 
 
 def render(task: dict[str, Any], sim: dict[str, Any], tool_limit: Optional[int] = None,
-           compact_tools: bool = False) -> str:
+           compact_tools: bool = False, numbered: bool = False) -> str:
     """The conversation as the labeler and the judge read it. The labeler always gets the full tool
-    results. The judge gets them compacted, and then cut, only when a call would not fit otherwise."""
+    results. The judge gets them compacted, and then cut, only when a call would not fit otherwise.
+    numbered: messages carry their index, for the final-run labels."""
     messages = sim["messages"]
     return "\n".join([
         "## The customer's instructions", *instructions(task), "",
-        "## The chat", *chat(messages, tool_limit, compact_tools), "",
+        "## The chat", *chat(messages, tool_limit, compact_tools, numbered), "",
         "## Database changes", *database_changes(task, messages),
     ]) + "\n"
