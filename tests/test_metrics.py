@@ -113,6 +113,73 @@ def test_the_rerun_check_counts_reruns_as_failures():
     assert r["reruns"] == 1 and r["success"]["share"] == 0.75
 
 
+def _attempts(run_dir, lines):
+    import json
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "attempts.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+
+
+def test_the_rerun_check_counts_only_failures_from_the_conversations_own_path(tmp_path):
+    """DEVIATIONS.md, 2026-12-04: the listed kinds count; overloads, lost networks and stops do not."""
+    fail = {"event": "fail", "trial": 0, "utc": "2026-12-05T01:00:00+00:00", "stop": False}
+    _attempts(tmp_path, [
+        {**fail, "task_id": "1", "kind": "too_large"},
+        {**fail, "task_id": "2", "kind": "rate_limited"},
+        {**fail, "task_id": "3", "kind": "fatal"},
+        {**fail, "task_id": "4", "kind": "other"},
+        {**fail, "task_id": "5"},  # an older log with no kind: counted
+        {**fail, "task_id": "6", "kind": "busy"},
+        {**fail, "task_id": "7", "kind": "network", "stop": True},
+        {**fail, "task_id": "8", "kind": "daily_cap", "stop": True},
+        {"event": "start", "task_id": "9", "trial": 0, "utc": "2026-12-05T01:00:00+00:00"},
+        {"event": "start", "task_id": "9", "trial": 0, "utc": "2026-12-05T02:00:00+00:00"},  # interrupted
+    ])
+    assert m._reruns(tmp_path) == {("1", 0), ("2", 0), ("3", 0), ("4", 0), ("5", 0)}
+
+
+def test_failures_on_3_utc_days_are_a_failure_for_good(tmp_path):
+    fail = {"event": "fail", "task_id": "1", "trial": 0, "stop": False, "kind": "busy"}
+    days = ["2026-12-05T23:00:00+00:00", "2026-12-06T00:30:00+00:00", "2026-12-07T10:00:00+00:00"]
+    _attempts(tmp_path, [{**fail, "utc": u} for u in days[:2]]
+              + [{**fail, "utc": days[2], "stop": True, "kind": "network"}])  # an interrupt: not a failure day
+    assert m._failed_for_good(tmp_path) == set()
+    _attempts(tmp_path, [{**fail, "utc": u} for u in days])
+    assert m._failed_for_good(tmp_path) == {("1", 0)}
+
+
+def test_a_conversation_failed_for_good_stays_a_failure_after_a_resume_finishes_it(tmp_path, monkeypatch):
+    import gzip
+    import json
+
+    run = tmp_path / "practice"
+    (run / "tasks").mkdir(parents=True)
+    sim = {"trial": 0, "termination_reason": "user_stop", "reward_info": {"reward": 1.0}}
+    (run / "tasks" / "1.json.gz").write_bytes(gzip.compress(json.dumps({"task": {"id": "1"},
+                                                                         "simulations": [sim]}).encode()))
+    monkeypatch.setattr(m, "RUNS_DIR", tmp_path)
+    assert [c.success for c in m.load_run("practice")] == [True]
+    fail = {"event": "fail", "task_id": "1", "trial": 0, "stop": False, "kind": "busy"}
+    _attempts(run, [{**fail, "utc": f"2026-12-0{d}T12:00:00+00:00"} for d in (5, 6, 7)])
+    assert [c.success for c in m.load_run("practice")] == [False]
+
+
+def test_the_rerun_check_keeps_the_tags_a_success_had():
+    """Phase 3 critique, m2: a rerun success with a 'contradicts' sign is not a removed, tagged failure."""
+    run = _final({1: (1, 1), 2: (1, 1)}, {("1", 0): {"rerun": True, "signs": frozenset({"contradicts"})}})
+    r = m.rerun_check(run)
+    assert r["tagged"]["count"] == 0 and r["success"]["conversations"] == 4 and r["success"]["share"] == 0.75
+
+
+def test_the_rerun_check_binds():
+    run = _final({t: (1, 1) for t in range(1, 41)})
+    assert m.binding_decision(run)["decision"] == "GO"
+    marks = {(str(t), 0): {"rerun": True} for t in range(1, 21)}
+    d = m.binding_decision(_final({t: (1, 1) for t in range(1, 41)}, marks))
+    assert d["gate"]["decision"] == "GO" and d["rerun_check"]["decision"] == "NO-GO"
+    assert d["decision"] == "NO-GO" and d["rerun_check_changed_it"] is True
+
+
 def test_paired_difference_and_kappa():
     d = m.paired_difference({"1": True, "2": False, "3": False}, {"1": [True, True], "2": [True, False], "3": [True, True]})
     assert d["tasks"] == 3 and d["difference"] == pytest.approx(0.5)

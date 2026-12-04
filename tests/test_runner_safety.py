@@ -326,13 +326,15 @@ def test_a_real_403_and_other_bad_requests_still_fail_at_once():
 
 def _fails(errors: list[Exception]):
     """A call that raises these errors in order, then succeeds. Counts its calls in .calls."""
-    def fn():
+    def fn(*args, **kwargs):
         fn.calls += 1
+        fn.kwargs = kwargs
         if fn.calls <= len(errors):
             raise errors[fn.calls - 1]
         return "ok"
 
     fn.calls = 0
+    fn.kwargs = {}
     return fn
 
 
@@ -383,19 +385,65 @@ def test_a_daily_cap_during_an_overload_stops_the_run():
     assert fn.calls == 16
 
 
-@pytest.mark.parametrize("kind", ["rate_limited", "retryable", "busy"])
+@pytest.mark.parametrize("kind", ["rate_limited", "busy"])
 def test_every_other_error_keeps_12_attempts(kind):
     exc = {
         "rate_limited": lambda: _v1_429("18.764474134"),
-        "retryable": lambda: litellm.APIConnectionError(message="no route", llm_provider="gemini", model="m"),
         # A plain 500 counts as busy in the stats, but can come back for the same request every time.
         "busy": lambda: _litellm_error_for(500, "INTERNAL", "An internal error has occurred."),
     }[kind]()
     assert llm_patch.classify(exc) == kind
     fn = _fails([exc] * 100)
-    with pytest.raises(type(exc)):
+    with pytest.raises(type(exc)) as raised:
         llm_patch.with_backoff(fn, sleep=lambda s: None, busy_attempts=llm_patch.BUSY_ATTEMPTS)()
     assert fn.calls == 12
+    assert raised.value.gate_kind == kind  # for the attempt log and the rerun check
+    assert not llm_patch.QUOTA_STOP.is_set()  # only this conversation's attempt fails
+
+
+@pytest.mark.parametrize("error", [
+    lambda: litellm.APIConnectionError(message="GeminiException - [Errno 8] nodename nor servname provided",
+                                       llm_provider="gemini", model="m"),
+    lambda: litellm.Timeout(message="Request timed out", model="m", llm_provider="gemini"),
+])
+def test_a_lost_connection_that_outlasts_its_retries_stops_the_run_as_an_interrupt(error):
+    """A sleeping Mac or a dropped network is not a failure of the conversation (DEVIATIONS.md, 2026-12-04)."""
+    from tau2.utils.errors import NonRetryableError
+
+    exc = error()
+    assert llm_patch.classify(exc) == "retryable"
+    assert llm_patch.with_backoff(_fails([exc] * 11), sleep=lambda s: None)() == "ok"  # retried as before
+    fn = _fails([exc] * 100)
+    with pytest.raises(llm_patch.NetworkStop, match="network") as raised:
+        llm_patch.with_backoff(fn, sleep=lambda s: None, busy_attempts=llm_patch.BUSY_ATTEMPTS)()
+    assert fn.calls == 12 and raised.value.gate_kind == "network"
+    assert isinstance(raised.value, NonRetryableError)  # tau2 stops the run instead of retrying it
+    later = _fails([])
+    with pytest.raises(llm_patch.NetworkStop):  # the next call stops at once, before calling the model
+        llm_patch.with_backoff(later, sleep=lambda s: None)()
+    assert later.calls == 0
+
+
+@pytest.mark.parametrize("error, kind", [
+    (lambda: litellm.BadRequestError(message="GeminiException - The input token count (20000) exceeds the maximum "
+                                     "number of tokens allowed", llm_provider="gemini", model="m"), "too_large"),
+    (lambda: litellm.BadRequestError(message="GeminiException - Invalid JSON payload", llm_provider="gemini",
+                                     model="m"), "fatal"),
+])
+def test_errors_raised_at_once_carry_their_kind(error, kind):
+    fn = _fails([error()])
+    with pytest.raises(litellm.BadRequestError) as raised:
+        llm_patch.with_backoff(fn, sleep=lambda s: None)()
+    assert fn.calls == 1 and raised.value.gate_kind == kind
+
+
+def test_every_request_has_an_explicit_time_limit():
+    fn = _fails([])
+    llm_patch.with_timeout(fn)(model="m")
+    assert fn.kwargs == {"model": "m", "timeout": llm_patch.REQUEST_TIMEOUT_S}
+    llm_patch.with_timeout(fn)(model="m", timeout=5)  # a caller's own limit is kept
+    assert fn.kwargs["timeout"] == 5
+    assert llm_patch.REQUEST_TIMEOUT_S == 600.0  # LiteLLM 1.82.6's own default, so runs behave as the baseline
 
 
 def test_without_busy_attempts_an_overloaded_provider_gets_12():
@@ -428,6 +476,7 @@ def test_install_gives_tau2_calls_the_longer_wait(monkeypatch):
     llm_patch.install()
     assert llm_utils.completion is not fn
     assert llm_utils.completion() == "ok" and fn.calls == 20
+    assert fn.kwargs["timeout"] == llm_patch.REQUEST_TIMEOUT_S
 
 
 def test_groq_retry_hint_with_minutes():
@@ -606,6 +655,7 @@ def test_every_failed_attempt_is_logged_with_its_time_and_no_key(tmp_path, monke
     assert [(x["event"], x["attempt"]) for x in lines] == [("start", 1), ("fail", 1), ("start", 2)]
     fail = lines[1]
     assert (fail["task_id"], fail["trial"], fail["error_type"], fail["stop"]) == ("5", 0, "RuntimeError", False)
+    assert fail["kind"] == "other"  # raised outside a model call
     assert "FAKEKEY" not in fail["error"] and fail["utc"].startswith("20") and fail["invocation"]
     assert (tmp_path / runner.STARTED_MARK).exists() and (backup / runner.STARTED_MARK).exists()
 
@@ -618,6 +668,56 @@ def test_every_failed_attempt_is_logged_with_its_time_and_no_key(tmp_path, monke
     last = json.loads((tmp_path / ledger.ATTEMPTS).read_text().splitlines()[-1])
     assert (last["event"], last["task_id"], last["trial"], last["error_type"]) == ("fail", "9", 1, "NonRetryableError")
     assert last["stop"] is True  # not a failure of the conversation: the 3-day close skips it
+    assert last["kind"] == "stop"
+
+    def network():
+        raise llm_patch._stop(llm_patch.NetworkStop, "network", "network: test")
+
+    with pytest.raises(llm_patch.NetworkStop):  # a lost network: an interrupt, like a quota stop
+        batch.run_with_retry(network, task=SimpleNamespace(id="11"), trial=0, seed=1, max_retries=2,
+                             retry_delay=0, console_display=False)
+    last = json.loads((tmp_path / ledger.ATTEMPTS).read_text().splitlines()[-1])
+    assert (last["task_id"], last["stop"], last["kind"]) == ("11", True, "network")
+
+
+def test_an_attempt_records_the_kind_of_error_under_tau2_s_own():
+    from gate import runner
+
+    inner = llm_patch._tag(RuntimeError("413 too large"), "too_large")
+    try:
+        try:
+            raise inner
+        except RuntimeError as e:
+            raise ValueError("tau2 wrapped it") from e
+    except ValueError as outer:
+        assert runner.error_kind(outer) == "too_large"
+    assert runner.error_kind(KeyboardInterrupt()) == "interrupt"
+
+
+def test_every_attempt_names_the_agent_it_ran(tmp_path):
+    from tau2.runner import batch
+
+    from gate import runner
+
+    runner.install_attempt_log(tmp_path, None, runner.agent_sha256())
+    batch.run_with_retry(lambda: SimpleNamespace(trial=None), task=SimpleNamespace(id="5"), trial=0, seed=1,
+                         max_retries=0, retry_delay=0, console_display=False)
+    start = json.loads((tmp_path / ledger.ATTEMPTS).read_text().splitlines()[0])
+    assert start["agent_sha256"] == runner.agent_sha256()[:12]
+
+
+def test_the_agent_hash_covers_the_agents_files_and_nothing_else(tmp_path, monkeypatch):
+    from gate import runner
+
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / "__init__.py").write_text("AGENT = 'a'\n")
+    monkeypatch.setattr(runner, "AGENT_DIR", tmp_path)
+    first = runner.agent_sha256()
+    (tmp_path / "__pycache__" / "__init__.cpython-312.pyc").write_bytes(b"cache")
+    (tmp_path / ".DS_Store").write_bytes(b"finder")
+    assert runner.agent_sha256() == first
+    (tmp_path / "rules.txt").write_text("a new rule\n")
+    assert runner.agent_sha256() != first
 
 
 def test_stale_task_files_are_removed(tmp_path):
@@ -666,3 +766,26 @@ def test_plan_uses_the_latest_run_and_counts_cached_tokens(tmp_path, monkeypatch
     groq = runner.history_per_conversation(
         "agent", spec, {"tpm_counts": "total", "cached_tokens_count_toward_limits": False})
     assert groq["tokens_per_conv"] == (210_000 - 90_000 + 9_000) / 3
+
+
+def test_the_plans_pace_comes_from_the_public_ledger_and_never_from_a_run_folder(tmp_path, monkeypatch):
+    """Until Dec 2026 it read the latest run's conversations.csv, a sealed file since the baseline
+    (DEVIATIONS.md, 2026-12-04)."""
+    from gate import runner
+
+    spec = load_spec(Path("configs/v1.yaml"))
+    a, u = spec.agent.model, spec.user.model
+    ledger_csv = tmp_path / "ledger.csv"
+    ledger_csv.write_text("run_id,agent_model,user_model,conversations_done,wall_seconds\n"
+                          f"old,{a},{u},10,6000\nr,{a},{u},28,100000\nr,{a},{u},30,1200\nother,x,{u},5,99\n")
+    monkeypatch.setattr(runner, "LEDGER_PATH", ledger_csv)
+    sealed = tmp_path / "runs" / "r"
+    sealed.mkdir(parents=True)
+    (sealed / "conversations.csv").write_text("task_id,duration_s,infra_error\n1,999999,False\n")
+    monkeypatch.setattr(runner, "RUNS_DIR", tmp_path / "runs")
+    opened = []
+    real_open = Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: opened.append(self) or real_open(self, *a, **k))
+    # The latest matching row finished 2 conversations (30 - 28) in 1,200 seconds: 10 minutes each.
+    assert runner.measured_minutes_per_conv(spec) == ("r", 10.0)
+    assert opened == [ledger_csv]

@@ -24,10 +24,10 @@ def _no_real_sealed_file_was_touched():
 
 @pytest.fixture(autouse=True)
 def _ledger_without_sealed_runs(monkeypatch, tmp_path_factory):
-    # gate.runner's plan reads the conversations.csv of the latest run of the same models
-    # (measured_minutes_per_conv). Since the baseline finished, that is a sealed run's per-task file.
-    # Until the runner skips sealed runs itself, tests see data/ledger.csv without the rows of sealed
-    # runs. A test that needs its own ledger still sets one.
+    # Until Dec 4, 2026, gate.runner's plan read the conversations.csv of the latest run of the same
+    # models (measured_minutes_per_conv), a sealed run's per-task file once the baseline finished. It
+    # now reads data/ledger.csv only. Tests still see the ledger without the rows of sealed runs, so no
+    # test depends on them. A test that needs its own ledger still sets one.
     from gate import runner
 
     src = runner.LEDGER_PATH

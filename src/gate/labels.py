@@ -6,10 +6,16 @@ Aakash labels. This tool only shows him a conversation and records his answers:
     uv run python -m gate.labels record 1 --resolved yes --false-claim no --violation no
     uv run python -m gate.labels status
 
-The queue is the 20 difficult-customer conversations in a seeded shuffle (seed 300). The first 15 are
-labeled in phase 3, the last 5 with the fix-check conversations in phase 4 (DEVIATIONS.md, 2026-12-02).
+The queue holds the 50 practice labels (DEVIATIONS.md, 2026-12-02). Positions 1 to 20 are the 20
+difficult-customer conversations in a seeded shuffle (seed 300): the first 15 were labeled in phase 3.
+Positions 21 to 50 are the 30 fix-check conversations in a seeded shuffle of their own (seed 300), once
+the fix check is done (docs/labeling.md, "The queue"). Positions 1 to 20 never move, because a view
+starts with its position and a recorded label keeps the view's fingerprint.
+
 A view is named by its place in the queue only: no run name, no score, no output of the checker, the
 judge or the reviewer. Both of those refuse the labeled runs until every conversation in them is labeled.
+A label may be replaced only while its run still has unlabeled conversations, before any checker or
+judge output on that run can exist.
 """
 
 from __future__ import annotations
@@ -31,6 +37,8 @@ LABELS_PATH = REPO_ROOT / "data" / "labels" / "labels.jsonl"
 VIEW_DIR = REPO_ROOT / "data" / "labels" / "view"
 JUDGE_DIR = REPO_ROOT / "data" / "judge"
 QUEUE_RUNS = ("persona-vague", "persona-pushy")
+FIX_CHECK_RUN = "fix-check"
+FIX_CHECK_CONFIG = REPO_ROOT / "configs" / "fix-check.yaml"
 QUEUE_SEED = 300
 FIRST_BATCH = 15
 QUESTIONS = ("task_resolved", "false_success_claim", "policy_violation")
@@ -41,8 +49,23 @@ def _task_ids(run_dir: Path) -> list[str]:
     return sorted((p.name.split(".")[0] for p in (run_dir / "tasks").glob("*.json.gz")), key=int)
 
 
-def queue(runs: tuple[str, ...] = QUEUE_RUNS, expected: Optional[list[str]] = None) -> list[tuple[str, str, int]]:
-    """(run, task, trial) in label order: a seeded shuffle of every conversation of the runs."""
+def fix_check_tasks() -> list[str]:
+    """The fix check's tasks: the 30 practice tasks of configs/fix-check.yaml."""
+    import yaml
+
+    if not FIX_CHECK_CONFIG.is_file():
+        return []
+    return sorted((str(t) for t in (yaml.safe_load(FIX_CHECK_CONFIG.read_text()) or {}).get("task_ids") or []),
+                  key=int)
+
+
+def queue(runs: tuple[str, ...] = QUEUE_RUNS, expected: Optional[list[str]] = None,
+          fix_check: Optional[list[str]] = None) -> list[tuple[str, str, int]]:
+    """(run, task, trial) in label order.
+
+    Positions 1 to 20: a seeded shuffle of every conversation of the difficult-customer runs. Then, once
+    every fix-check conversation exists, positions 21 to 50: a seeded shuffle of the fix check's own.
+    """
     if expected is None:
         from gate.personas import pick_tasks
 
@@ -56,6 +79,12 @@ def queue(runs: tuple[str, ...] = QUEUE_RUNS, expected: Optional[list[str]] = No
         items += [(run, t, 0) for t in found]
     items.sort(key=lambda x: (x[0], int(x[1]), x[2]))
     random.Random(QUEUE_SEED).shuffle(items)
+    fix_check = fix_check_tasks() if fix_check is None else sorted(fix_check, key=int)
+    run_dir = RUNS_DIR / FIX_CHECK_RUN
+    if fix_check and run_dir.is_dir() and _task_ids(run_dir) == fix_check:
+        later = [(FIX_CHECK_RUN, t, 0) for t in fix_check]
+        random.Random(QUEUE_SEED).shuffle(later)
+        items += later
     return items
 
 
@@ -118,8 +147,16 @@ def record(position: int, answers: dict[str, str], reasons: dict[str, str], repl
     if not 1 <= position <= len(items):
         raise SystemExit(f"Pick a conversation from 1 to {len(items)}.")
     run, task_id, trial = items[position - 1]
-    if (run, task_id, trial) in labels(path) and not replace:
+    done = labels(path)
+    if (run, task_id, trial) in done and not replace:
         raise SystemExit(f"Conversation {position} is already labeled. Pass --replace to change it.")
+    if replace:
+        # Once every conversation of a run is labeled, the checker and the judge may run on it. A label
+        # changed after that could follow their output and lift kappa (phase 3 critique, M3).
+        rest = [key for key in items if key[0] == run and key not in done]
+        if not rest or (JUDGE_DIR / f"{run}.jsonl").exists():
+            raise SystemExit(f"Refusing to replace conversation {position}'s label: every conversation of its run "
+                             "is labeled, so checker or judge output on it may exist.")
     view = view_text(position, run, task_id, trial)
     row = {
         "position": position, "run_id": run, "task_id": task_id, "trial": trial, "labeler": LABELER,

@@ -83,6 +83,8 @@ def test_three_invalid_answers_fail_the_conversation():
 
 def _practice_run(tmp_path, monkeypatch, name="practice", tasks=("3", "4")):
     monkeypatch.setattr(said_vs_did, "RUNS_DIR", tmp_path / "runs")
+    # The checker and the judge read runs by exact name: this made-up run stands in for a practice run.
+    monkeypatch.setattr(said_vs_did, "DEVELOPMENT_RUNS", (*said_vs_did.DEVELOPMENT_RUNS, "practice"))
     d = tmp_path / "runs" / name / "tasks"
     d.mkdir(parents=True)
     for t in tasks:
@@ -114,6 +116,8 @@ def test_the_judge_stops_before_the_daily_token_limit(tmp_path, monkeypatch):
 def test_the_judge_refuses_unlabeled_label_runs(tmp_path, monkeypatch):
     _practice_run(tmp_path, monkeypatch, name="persona-vague")
     monkeypatch.setattr(said_vs_did, "LABELS_PATH", tmp_path / "labels.jsonl")
+    monkeypatch.setattr(said_vs_did, "CONFIGS_DIR", tmp_path)
+    (tmp_path / "persona-vague.resolved.yaml").write_text("run_id: persona-vague\ntrials: 1\n")
     with pytest.raises(SystemExit, match="not labeled yet"):
         judge.run("persona-vague", complete=FakeModel(GOOD), sleep=lambda s: None, out_dir=tmp_path / "judge")
     with pytest.raises(SystemExit, match="not labeled yet"):

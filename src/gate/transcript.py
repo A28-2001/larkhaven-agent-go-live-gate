@@ -189,6 +189,21 @@ def _item(it: dict[str, Any]) -> str:
     return f"{it.get('name')} (item {it.get('item_id')}; {opts}; ${it.get('price'):,.2f})"
 
 
+def _catalog_item(db: Any, it: dict[str, Any]) -> dict[str, Any]:
+    """An item as the catalog lists it under its item ID.
+
+    tau2's modify_pending_order_items gives every changed item the options and price of the last new item
+    in the call (DEVIATIONS.md, flagged tau2 issues). So the view shows a changed order's new items by
+    item ID from the catalog, not from the order's record (phase 3 critique, M3). With one changed item the
+    two agree, so the text is the same as before.
+    """
+    for product in db.products.values():
+        variant = product.variants.get(it.get("item_id"))
+        if variant is not None:
+            return {**it, "options": variant.options, "price": variant.price}
+    return it
+
+
 def database_changes(task: dict[str, Any], messages: list[dict[str, Any]]) -> list[str]:
     """A plain before and after of every order or user the chat changed."""
     before, after = _replay(task, messages)
@@ -202,7 +217,7 @@ def database_changes(task: dict[str, Any], messages: list[dict[str, Any]]) -> li
             lines.append(f"  status: {o0['status']} -> {o1['status']}")
         for i, (a, b) in enumerate(zip(o0["items"], o1["items"])):
             if a != b:
-                lines.append(f"  item {i + 1}: {_item(a)} -> {_item(b)}")
+                lines.append(f"  item {i + 1}: {_item(a)} -> {_item(_catalog_item(after, b))}")
         if o0["address"] != o1["address"]:
             lines.append(f"  address: {_address(o0['address'])} -> {_address(o1['address'])}")
         for p in o1["payment_history"][len(o0["payment_history"]):]:

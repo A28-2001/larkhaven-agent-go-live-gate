@@ -9,7 +9,12 @@
    so a spent quota does not burn through the remaining tasks. Rerun the same command after
    the quota resets: tau2 skips finished conversations and retries failed ones. A request too
    large for the free limits fails only its own conversation, as an infrastructure error.
-3. Token usage keeps cached and reasoning tokens and the provider's rate-limit headers.
+3. A lost connection or a timeout that outlasts its retries stops the whole run too, as an
+   interrupt (NetworkStop): a sleeping Mac or a dropped network is not a failure of the
+   conversation. Every request has an explicit time limit (DEVIATIONS.md, 2026-12-04).
+4. Every error that ends a call carries its kind (gate_kind), so the attempt log can record it
+   and the rerun check can count only the kinds that come from the conversation's own path.
+5. Token usage keeps cached and reasoning tokens and the provider's rate-limit headers.
    tau2's own get_response_usage keeps only prompt and completion tokens.
 """
 
@@ -24,8 +29,10 @@ from typing import Any, Callable, Optional
 
 STATS: Counter = Counter()
 _STATS_LOCK = threading.Lock()
+# Set once the run must stop: a key or quota error (QuotaStop), or a lost network (NetworkStop).
+# Every later call raises the same stop at once.
 QUOTA_STOP = threading.Event()
-STOP_REASON: dict[str, str] = {}
+STOP_REASON: dict[str, Any] = {}
 
 # Groq: "tokens per day (TPD)". Gemini: quota IDs such as "GenerateRequestsPerDayPerProjectPerModel-FreeTier".
 DAILY_CAP_MARKERS = ("per day", "(tpd)", "(rpd)", "tokens_per_day", "requests_per_day", "daily", "perday")
@@ -50,6 +57,11 @@ GEMINI_429 = re.compile(r'"code":\s*429\b.*"status":\s*"resource_exhausted"', re
 # Attempts for one call while the provider says it is overloaded, as install() sets it: 14 to 28 minutes of
 # waiting. Other retried errors keep with_backoff's 12 (DEVIATIONS.md, Nov 30, 2026).
 BUSY_ATTEMPTS = 20
+# Seconds a request may take before LiteLLM gives up on it with a Timeout, which is retried like a lost
+# connection. 600 is LiteLLM 1.82.6's own default for completion() (main.py, "TIMEOUT LOGIC"), so runs
+# behave as the baseline did. It is set here so the limit shows in our code and cannot change with the
+# library (DEVIATIONS.md, 2026-12-04).
+REQUEST_TIMEOUT_S = 600.0
 
 _RETRY_HINTS = (
     re.compile(r"retrydelay['\"]?\s*:\s*['\"](\d+(?:\.\d+)?)s"),         # Gemini RetryInfo
@@ -76,6 +88,29 @@ class QuotaStop(_non_retryable_base()):
     """A limit that retrying cannot fix today. Stops the run; resume later."""
 
 
+class NetworkStop(_non_retryable_base()):
+    """A lost connection or a timeout that outlasted its retries. Stops the run as an interrupt: the
+    attempt is not a failure of the conversation (DEVIATIONS.md, 2026-12-04). Resume later."""
+
+
+def _tag(exc: BaseException, kind: str) -> BaseException:
+    """Record the error's kind on the exception, for the attempt log (gate.runner.error_kind)."""
+    try:
+        exc.gate_kind = kind  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - an exception that refuses attributes keeps no kind
+        pass
+    return exc
+
+
+def _stop(cls: type, kind: str, reason: str) -> BaseException:
+    """Stop the run: every later call raises the first stop again."""
+    STOP_REASON.setdefault("reason", reason)
+    STOP_REASON.setdefault("cls", cls)
+    STOP_REASON.setdefault("kind", kind)
+    QUOTA_STOP.set()
+    return _tag(STOP_REASON["cls"](STOP_REASON["reason"]), STOP_REASON["kind"])
+
+
 def classify(exc: Exception) -> str:
     """Return the error kind.
 
@@ -83,7 +118,7 @@ def classify(exc: Exception) -> str:
     Raised at once, failing only that conversation: 'too_large', 'fatal'.
     Retried: 'busy' (the provider is overloaded, e.g. Gemini 503 "high demand"),
     'rate_limited' (our own per-minute limit), 'retryable' (connection errors, timeouts).
-    Raised at once: 'fatal'.
+    A 'retryable' error that outlasts its retries stops the run as an interrupt (NetworkStop).
     """
     import litellm
 
@@ -152,7 +187,8 @@ def with_backoff(
     # the attempts of a per-minute limit that follows it.
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         if QUOTA_STOP.is_set():
-            raise QuotaStop(STOP_REASON.get("reason", "quota stop"))
+            raise _tag(STOP_REASON.get("cls", QuotaStop)(STOP_REASON.get("reason", "quota stop")),
+                       STOP_REASON.get("kind", "stop"))
         failed: Counter = Counter()  # this call's failed attempts: overload errors (True) and the rest (False)
         while True:
             try:
@@ -164,21 +200,32 @@ def with_backoff(
                 if kind in STOP_KINDS:
                     from gate.ledger import scrub  # scrubbed before the cut, so no key is left half cut
 
-                    STOP_REASON.setdefault("reason", f"{kind}: {scrub(str(exc))[:300]}")
-                    QUOTA_STOP.set()
-                    raise QuotaStop(STOP_REASON["reason"]) from exc
+                    raise _stop(QuotaStop, kind, f"{kind}: {scrub(str(exc))[:300]}") from exc
                 if kind in ("fatal", "too_large"):
-                    raise
+                    raise _tag(exc, kind)
                 patient = kind == "busy" and overloaded(exc)
                 failed[patient] += 1
                 if failed[patient] >= (busy_attempts if patient and busy_attempts else max_attempts):
-                    raise
+                    if kind == "retryable":
+                        from gate.ledger import scrub
+
+                        raise _stop(NetworkStop, "network", f"network: {scrub(str(exc))[:300]}") from exc
+                    raise _tag(exc, kind)
                 wait = min(cap_seconds, base_seconds * 2 ** (failed[patient] - 1)) * random.uniform(0.5, 1.0)
                 hint = retry_hint_seconds(exc)
                 if hint is not None:
                     wait = min(cap_seconds, max(wait, hint + 1.0))
                 _bump("api_retries")
                 sleep(wait)
+
+    return wrapped
+
+
+def with_timeout(fn: Callable[..., Any], seconds: float = REQUEST_TIMEOUT_S) -> Callable[..., Any]:
+    """Give every request an explicit time limit, unless the caller set one."""
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("timeout", seconds)
+        return fn(*args, **kwargs)
 
     return wrapped
 
@@ -214,6 +261,6 @@ def install() -> None:
         return
     import tau2.utils.llm_utils as llm_utils
 
-    llm_utils.completion = with_backoff(llm_utils.completion, busy_attempts=BUSY_ATTEMPTS)
+    llm_utils.completion = with_backoff(with_timeout(llm_utils.completion), busy_attempts=BUSY_ATTEMPTS)
     llm_utils.get_response_usage = usage_with_cache
     _INSTALLED = True

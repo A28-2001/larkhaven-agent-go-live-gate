@@ -188,8 +188,8 @@ def patched_runner(config_path: Path, style: str, text: str, spec: Any) -> Itera
               f"({len(tasks)} tasks, no API call)")
 
     def resolved_record(spec_: Any, task_ids: list[str], state: dict[str, Any],
-                        policy_sha256: Optional[str] = None) -> dict[str, Any]:
-        record = saved["resolved_record"](spec_, task_ids, state, policy_sha256)
+                        policy_sha256: Optional[str] = None, agent_digest: Optional[str] = None) -> dict[str, Any]:
+        record = saved["resolved_record"](spec_, task_ids, state, policy_sha256, agent_digest)
         record["persona"] = {"style": style, "file": "client/personas.md", "sha256": digest}
         return record
 

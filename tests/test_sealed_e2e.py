@@ -96,9 +96,9 @@ def test_a_sealed_baseline_and_final_run_from_start_to_finish(tmp_path, monkeypa
 
     # 2. Run records and analysis work committed while it is paused do not block the resume. The
     #    gate code, the tagging rules and the labels the final run needs at v2 come in this way too.
-    for rel in runner.REQUIRED_AT_V2:
-        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
-        (repo / rel).write_text(f"# {rel}, written while the baseline is paused\n")
+    from v2_contents import write_v2_files
+
+    write_v2_files(repo)
     git("add", ".")
     git("commit", "-qm", "checker and run records")
     monkeypatch.setattr(batch, "run_tasks", _fake_run_tasks(policy))

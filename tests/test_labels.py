@@ -43,6 +43,23 @@ def test_the_queue_is_a_seeded_shuffle_of_every_conversation(tmp_path, monkeypat
     assert items == expect
 
 
+def test_the_fix_check_comes_after_the_first_20_in_a_shuffle_of_its_own(tmp_path, monkeypatch):
+    """docs/labeling.md: positions 1 to 20 never move; the 30 fix-check chats are 21 to 50 (Aakash, Dec 4)."""
+    first = _runs(tmp_path, monkeypatch)
+    fix = ["4", "7", "10", "20", "31"]
+    assert labels.queue(expected=TASKS, fix_check=fix) == first  # no fix-check conversations yet
+    d = tmp_path / "runs" / "fix-check" / "tasks"
+    d.mkdir(parents=True)
+    for t in fix[:-1]:
+        (d / f"{t}.json.gz").write_bytes(b"")
+    assert labels.queue(expected=TASKS, fix_check=fix) == first  # not done: positions 21 on wait
+    (d / "31.json.gz").write_bytes(b"")
+    items = labels.queue(expected=TASKS, fix_check=fix)
+    later = [("fix-check", t, 0) for t in sorted(fix, key=int)]
+    random.Random(300).shuffle(later)
+    assert items[:len(first)] == first and items[len(first):] == later
+
+
 def test_the_queue_waits_for_both_runs(tmp_path, monkeypatch):
     _runs(tmp_path, monkeypatch)
     with pytest.raises(SystemExit, match="not done"):
@@ -85,6 +102,15 @@ def test_recording_answers(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="yes or no"):
         labels.record(3, {"task_resolved": "maybe", "false_success_claim": "no", "policy_violation": "no"}, {},
                       items=items, path=path)
+    # Once every conversation of the run is labeled, the checker may run on it: no more replacing.
+    run = items[1][0]
+    for position, key in enumerate(items, start=1):
+        if key[0] == run and key not in labels.labels(path):
+            labels.record(position, {"task_resolved": "yes", "false_success_claim": "no", "policy_violation": "no"},
+                          {}, items=items, path=path)
+    with pytest.raises(SystemExit, match="every conversation of its run is labeled"):
+        labels.record(2, {"task_resolved": "yes", "false_success_claim": "no", "policy_violation": "no"}, {},
+                      replace=True, items=items, path=path)
 
 
 def test_status_shows_counts_only(tmp_path, monkeypatch):
@@ -104,6 +130,8 @@ def test_labels_unlock_the_checker_for_a_run_only_when_all_are_done(tmp_path, mo
     path = tmp_path / "labels.jsonl"
     monkeypatch.setattr(said_vs_did, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setattr(said_vs_did, "LABELS_PATH", path)
+    monkeypatch.setattr(said_vs_did, "CONFIGS_DIR", tmp_path)
+    (tmp_path / "persona-vague.resolved.yaml").write_text("run_id: persona-vague\ntrials: 1\n")
     vague = [i for i, key in enumerate(items, start=1) if key[0] == "persona-vague"]
     labels.record(vague[0], {"task_resolved": "yes", "false_success_claim": "no", "policy_violation": "no"}, {},
                   items=items, path=path)
@@ -112,3 +140,36 @@ def test_labels_unlock_the_checker_for_a_run_only_when_all_are_done(tmp_path, mo
     labels.record(vague[1], {"task_resolved": "yes", "false_success_claim": "no", "policy_violation": "no"}, {},
                   items=items, path=path)
     assert len(said_vs_did.conversations("persona-vague")) == 2
+
+
+def test_the_view_shows_each_new_item_as_the_catalog_lists_it():
+    """tau2's item bug: a two-item change gives both items the last new item's options and price. The view
+    shows each new item from the catalog by its item ID instead (phase 3 critique, M3)."""
+    from tau2.data_model.message import ToolCall
+    from tau2.domains.retail.environment import get_environment
+
+    env = get_environment()
+    db = env.tools.db
+
+    def other_variant(item):
+        product = db.products[item.product_id]
+        return next((v for v in product.variants.values()
+                     if v.item_id != item.item_id and v.available and v.price != item.price), None)
+
+    order = next(o for _, o in sorted(db.orders.items()) if o.status == "pending" and len(o.items) >= 2
+                 and len({it.product_id for it in o.items}) == len(o.items) and all(other_variant(it) for it in o.items))
+    old = order.items[:2]
+    new = [other_variant(it) for it in old]
+    payment = order.payment_history[0].payment_method_id
+    args = {"order_id": order.order_id, "item_ids": [it.item_id for it in old],
+            "new_item_ids": [v.item_id for v in new], "payment_method_id": payment}
+    tool = env.get_response(ToolCall(id="c1", name="modify_pending_order_items", arguments=args))
+    assert not tool.error
+    messages = [{"role": "assistant", "content": None, "requestor": "assistant",
+                 "tool_calls": [{"id": "c1", "name": "modify_pending_order_items", "arguments": args,
+                                 "requestor": "assistant"}]},
+                {"role": "tool", "id": "c1", "content": tool.content, "error": False, "requestor": "assistant"}]
+    text = "\n".join(transcript.database_changes({"id": "fixture"}, messages))
+    for v in new:
+        opts = ", ".join(f"{k} {val}" for k, val in v.options.items())
+        assert f"(item {v.item_id}; {opts}; ${v.price:,.2f})" in text

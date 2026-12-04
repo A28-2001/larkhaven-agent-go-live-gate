@@ -302,6 +302,18 @@ VOID_MARKS = ("policy_mismatch", "unfrozen_code")
 # Files that must exist at the `v2` tag before the final run (PREREG.md sections 4 and 7).
 REQUIRED_AT_V2 = ("src/gate/metrics.py", "src/gate/said_vs_did.py", "docs/simulator_tagging.md",
                   "data/labels/labels.jsonl", "data/labels/kappa.json")
+# What those files must hold at `v2` (DEVIATIONS.md, 2026-12-04): the 50 practice labels, every one
+# with all three answers, and kappa computed with the checker exactly as frozen at `v2`.
+LABELED_RUNS = ("persona-vague", "persona-pushy", "fix-check")  # DEVIATIONS.md, 2026-12-02
+PRACTICE_LABELS = 50
+LABEL_QUESTIONS = ("task_resolved", "false_success_claim", "policy_violation")
+CHECKER_FILE = "src/gate/said_vs_did.py"
+# A row of the deviations table that can disclose a changed run file: dated, and approved by Aakash with
+# a date (DEVIATIONS.md, 2026-12-04). It must name the file in backticks.
+APPROVED_ROW = re.compile(r"^\|\s*\d{4}-\d{2}-\d{2}\s*\|.*\|\s*Aakash, \d{4}-\d{2}-\d{2}\s*\|\s*$")
+# Where fixes live. A hash of its files (the agent's code and instructions) is recorded with every run
+# and on every attempt, so a run that mixes two agents shows (DEVIATIONS.md, 2026-12-04).
+AGENT_DIR = REPO_ROOT / "src" / "gate" / "agent"
 # Written into the run folder, and its backup copy, when the first conversation of a run starts.
 STARTED_MARK = "conversations_started.txt"
 # Held while a runner works on a run folder, so a second runner cannot run the same conversations.
@@ -400,13 +412,13 @@ def check_sealed_stage(spec: RunSpec, ledger_path: Optional[Path] = None,
             raise SystemExit("Refusing the final run: the `v1` tag does not exist.")
         other = [p for p in RUN_FILES if p != "src/gate/agent"]
         changed = _git("diff", "--name-only", "v1", "v2", "--", *other).split()
-        diff = _git("diff", "--no-color", "--no-ext-diff", "v1", "HEAD", "--", "DEVIATIONS.md")
-        added = "\n".join(line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++"))
-        undisclosed = [p for p in changed if not re.search(rf"(?<![\w./-]){re.escape(p)}(?![\w./-])", added)]
+        rows = new_approved_deviations()
+        undisclosed = [p for p in changed if not any(f"`{p}`" in row for row in rows)]
         if undisclosed:
-            raise SystemExit("Refusing the final run: these changed between `v1` and `v2` and are not named in a "
-                             f"DEVIATIONS.md line added since `v1`: {', '.join(undisclosed)}. Only src/gate/agent/ "
-                             "may change freely.")
+            raise SystemExit("Refusing the final run: these changed between `v1` and `v2` and are not named, in "
+                             "backticks, in a dated DEVIATIONS.md row approved by Aakash and added between `v1` "
+                             f"and `v2`: {', '.join(undisclosed)}. Only src/gate/agent/ may change freely.")
+        check_labels_and_kappa_at_v2()
         manifest = manifest or load_sealed_manifest() or {}
         sealed_tasks = sorted(manifest.get("tasks") or [], key=int)
         baselines = {r.get("run_id") for r in records
@@ -424,12 +436,100 @@ def check_sealed_stage(spec: RunSpec, ledger_path: Optional[Path] = None,
             raise SystemExit("Refusing the final run: no finished sealed baseline run exists.")
 
 
+def deviation_rows(text: str) -> list[str]:
+    """The rows of the first table in DEVIATIONS.md, the deviations. The flagged tau2 issues come after it."""
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.startswith("| Date | What changed |")), None)
+    if start is None:
+        return []
+    rows = []
+    for line in lines[start + 2:]:  # skip the header and its |---| line
+        if not line.startswith("|"):
+            break
+        rows.append(line)
+    return rows
+
+
+def new_approved_deviations() -> list[str]:
+    """Rows added to the deviations table between `v1` and `v2`, dated and approved by Aakash.
+
+    Refuses if any line of DEVIATIONS.md at `v1` was changed or removed since: an edited old row would
+    otherwise read as a new one.
+    """
+    diff = _git("diff", "--no-color", "--no-ext-diff", "--unified=0", "v1", "HEAD", "--", "DEVIATIONS.md")
+    removed = [line for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")]
+    if removed:
+        raise SystemExit(f"Refusing the final run: {len(removed)} line(s) of DEVIATIONS.md as at `v1` were changed "
+                         "or removed. Rows are only ever added (PREREG.md section 3).")
+    old = set(deviation_rows(_git("show", "v1:DEVIATIONS.md")))
+    return [row for row in deviation_rows(_git("show", "v2:DEVIATIONS.md"))
+            if row not in old and APPROVED_ROW.match(row)]
+
+
+def check_labels_and_kappa_at_v2() -> None:
+    """At `v2`: the 50 practice labels, each with all three answers, and kappa computed with the checker
+    exactly as frozen at `v2` (PREREG.md section 7; DEVIATIONS.md, 2026-12-04)."""
+    latest: dict[tuple[str, str, int], dict[str, Any]] = {}
+    for line in _git("show", "v2:data/labels/labels.jsonl").splitlines():
+        if line.strip():
+            r = json.loads(line)
+            latest[(str(r.get("run_id")), str(r.get("task_id")), int(r.get("trial") or 0))] = r
+    complete = [k for k, r in latest.items()
+                if k[0] in LABELED_RUNS and all(r.get(q) in ("yes", "no") for q in LABEL_QUESTIONS)]
+    if len(complete) != PRACTICE_LABELS:
+        raise SystemExit(f"Refusing the final run: `v2` holds {len(complete)} complete practice labels, not "
+                         f"{PRACTICE_LABELS} (PREREG.md section 7).")
+    checker = subprocess.run(["git", "show", f"v2:{CHECKER_FILE}"], cwd=REPO_ROOT, capture_output=True, check=False)
+    try:
+        kappa = json.loads(_git("show", "v2:data/labels/kappa.json") or "{}")
+    except json.JSONDecodeError:
+        kappa = {}
+    if checker.returncode != 0 or kappa.get("checker_sha256") != hashlib.sha256(checker.stdout).hexdigest():
+        raise SystemExit("Refusing the final run: data/labels/kappa.json at `v2` does not name the SHA-256 of "
+                         f"{CHECKER_FILE} at `v2` (checker_sha256), so kappa was not computed with the frozen checker.")
+
+
+def agent_sha256() -> str:
+    """SHA-256 of the files in src/gate/agent/: the agent's code and its instructions. Python's caches and
+    hidden files (such as a .DS_Store that macOS writes) are left out."""
+    h = hashlib.sha256()
+    for path in sorted(AGENT_DIR.rglob("*")):
+        rel = path.relative_to(AGENT_DIR)
+        if (path.is_file() and "__pycache__" not in rel.parts and path.suffix != ".pyc"
+                and not any(part.startswith(".") for part in rel.parts)):
+            h.update(str(path.relative_to(AGENT_DIR)).encode() + b"\0" + path.read_bytes() + b"\0")
+    return h.hexdigest()
+
+
+def error_kind(exc: BaseException) -> str:
+    """The kind of error that ended an attempt, for attempts.jsonl and the rerun check.
+
+    Model-call errors carry the kind gate.llm_patch gave them (too_large, fatal, busy, rate_limited, a stop
+    kind, or network). 'other' is an error raised outside a model call, in tau2's or the agent's own code.
+    'stop' is any other stop of the whole run, and 'interrupt' is Ctrl+C or the process being stopped.
+    """
+    from tau2.utils.errors import NonRetryableError
+
+    seen: set[int] = set()
+    e: Optional[BaseException] = exc
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        kind = getattr(e, "gate_kind", None)
+        if kind:
+            return str(kind)
+        e = e.__cause__ or e.__context__
+    if isinstance(exc, NonRetryableError):
+        return "stop"
+    return "other" if isinstance(exc, Exception) else "interrupt"
+
+
 def quiet_tau2_progress() -> None:
-    """Sealed runs show counts only.
+    """Every run shows counts only (DEVIATIONS.md, 2026-12-04).
 
     tau2's status line prints a running average reward next to the task that is running, which
     together reveal each task's result. Its per-conversation panels are switched off separately
-    (run_tasks(console_display=False)).
+    (run_tasks(console_display=False)). Sealed runs must not show scores (PREREG.md section 3), and
+    labeled practice runs must not show them before Aakash has labeled every conversation.
     """
     from tau2.runner import progress
 
@@ -438,13 +538,13 @@ def quiet_tau2_progress() -> None:
             with self._lock:
                 if not self.running_tasks:
                     continue
-                text = f"Status: {self.completed_count}/{self.total_count} complete (sealed run: no scores shown)."
+                text = f"Status: {self.completed_count}/{self.total_count} complete (no scores shown)."
             progress.ConsoleDisplay.console.print(progress.Text(text=text, style="cyan"))
 
     progress.StatusMonitor._monitor = counts_only
 
 
-def install_attempt_log(run_dir: Path, backup_dir: Optional[Path] = None) -> None:
+def install_attempt_log(run_dir: Path, backup_dir: Optional[Path] = None, agent_digest: str = "") -> None:
     """Log every attempt of a conversation in attempts.jsonl: a "start" line, and a "fail" line if it raises.
 
     tau2 retries a conversation inside a run (max_retries) and saves only its last failure. On
@@ -454,6 +554,7 @@ def install_attempt_log(run_dir: Path, backup_dir: Optional[Path] = None) -> Non
     (PREREG.md section 4). Every line carries this invocation's id, because attempt numbers start
     again at 1 on each resume. The first attempt also writes STARTED_MARK into the run folder and
     its backup copy, so check_sealed_rerun knows that conversations ran, even after a Ctrl+C.
+    A start line carries the agent's hash (agent_sha256), and a fail line the error's kind (error_kind).
     """
     import threading
     import uuid
@@ -488,12 +589,12 @@ def install_attempt_log(run_dir: Path, backup_dir: Optional[Path] = None) -> Non
             attempt += 1
             who = {"invocation": invocation, "task_id": str(getattr(task, "id", "")), "trial": trial,
                    "attempt": attempt}
-            log({"event": "start", "utc": ledger.utc_now(), **who})
+            log({"event": "start", "utc": ledger.utc_now(), **who, "agent_sha256": agent_digest[:12]})
             try:
                 return run_fn()
             except BaseException as e:  # noqa: BLE001 - logged, then raised unchanged
                 stop = isinstance(e, NonRetryableError) or not isinstance(e, Exception)
-                log({"event": "fail", "utc": ledger.utc_now(), **who, "stop": stop,
+                log({"event": "fail", "utc": ledger.utc_now(), **who, "stop": stop, "kind": error_kind(e),
                      "error_type": type(e).__name__, "error": ledger.scrub(str(e))[:300]})
                 raise
 
@@ -814,9 +915,11 @@ def sha256(path: Path) -> str:
 
 
 def resolved_record(spec: RunSpec, task_ids: list[str], state: dict[str, Any],
-                    policy_sha256: Optional[str] = None) -> dict[str, Any]:
-    """The run's resolved config. policy_sha256 is the hash of the bytes the agent was given."""
+                    policy_sha256: Optional[str] = None, agent_digest: Optional[str] = None) -> dict[str, Any]:
+    """The run's resolved config. policy_sha256 is the hash of the bytes the agent was given, and
+    agent_digest the hash of the agent's files (agent_sha256)."""
     policy_sha256 = policy_sha256 or sha256(REPO_ROOT / spec.policy_file)
+    agent_digest = agent_digest or agent_sha256()
     return {
         "run_id": spec.run_id,
         "purpose": spec.purpose,
@@ -839,14 +942,17 @@ def resolved_record(spec: RunSpec, task_ids: list[str], state: dict[str, Any],
         "policy_sha256": policy_sha256,
         "evaluation": "tau2 env evaluation type (database end state only)",
         "communicate_scorer": "substring (no LLM)",
-        "patches": "gate.llm_patch: backoff, quota stop, cached-token usage; "
-                   "gate.policy_patch: the agent reads policy_file",
+        "patches": "gate.llm_patch: backoff, quota stop, network stop, 600 s request limit, error kinds, "
+                   "cached-token usage; gate.policy_patch: the agent reads policy_file",
         "stage": spec.stage,
+        "agent_sha256": agent_digest,
     }
 
 
+# A resume must keep all of these. agent_sha256 refuses a resume with another agent, so a run never
+# mixes two (DEVIATIONS.md, 2026-12-04).
 SAME_RUN_KEYS = ("tau2_commit", "split", "task_ids", "trials", "seed", "agent", "user",
-                 "max_steps", "max_errors", "policy_sha256", "stage")
+                 "max_steps", "max_errors", "policy_sha256", "stage", "agent_sha256")
 
 
 def repo_relative(path: Path) -> Optional[str]:
@@ -944,28 +1050,31 @@ def fit_to_limits(todo: int, tokens_per_conv: float, calls_per_conv: float,
 
 
 def measured_minutes_per_conv(spec: RunSpec) -> Optional[tuple[str, float]]:
-    """Wall-clock minutes per conversation in the latest earlier run of the same models.
+    """Wall-clock minutes per conversation, from data/ledger.csv only (DEVIATIONS.md, 2026-12-04).
 
-    The free limits alone understate the time: the free endpoint's busy errors and retries
-    dominate it (SPEC.md section 9). Reads that run's conversations.csv (duration per conversation).
+    The free limits alone understate the time: the free endpoint's busy errors and retries dominate
+    it (SPEC.md section 9). Takes the latest ledger row of the same agent and user models that
+    finished conversations, and divides its wall time by the conversations that row finished (the
+    rise in conversations_done since the run's previous row). It never opens a run folder. Until Dec
+    2026 it read the latest run's conversations.csv, which since the baseline was a sealed run's
+    per-conversation file.
     """
     import csv
 
     if not LEDGER_PATH.exists():
         return None
     latest = None
+    done_before: dict[str, int] = {}
     with LEDGER_PATH.open() as f:
         for row in csv.DictReader(f):
+            done = int(row.get("conversations_done") or 0)
+            new = done - done_before.get(row["run_id"], 0)
+            done_before[row["run_id"]] = max(done, done_before.get(row["run_id"], 0))
+            wall = float(row.get("wall_seconds") or 0)
             if (row["agent_model"] == spec.agent.model and row["user_model"] == spec.user.model
-                    and int(row["conversations_done"] or 0) > 0):
-                latest = row["run_id"]
-    path = RUNS_DIR / str(latest) / "conversations.csv"
-    if latest is None or not path.exists():
-        return None
-    with path.open() as f:
-        durations = [float(r["duration_s"]) for r in csv.DictReader(f)
-                     if r.get("duration_s") and r.get("infra_error") != "True"]
-    return (latest, sum(durations) / len(durations) / 60) if durations else None
+                    and new > 0 and wall > 0):
+                latest = (row["run_id"], wall / new / 60)
+    return latest
 
 
 def print_plan(spec: RunSpec, task_ids: list[str], done: int) -> None:
@@ -1165,6 +1274,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     check_tau2_data_dir()
 
     tau2_config = build_tau2_config(spec)
+    agent_digest = agent_sha256()  # the agent build_tau2_config just loaded
     tasks = resolve_tasks(tau2_config)
     task_ids = [str(t.id) for t in tasks]
     run_dir = RUNS_DIR / spec.run_id
@@ -1221,7 +1331,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         if sealed:
             check_loaded_modules()
-        record = resolved_record(spec, task_ids, state, policy_sha)
+        record = resolved_record(spec, task_ids, state, policy_sha, agent_digest)
         if resolved_path.exists():
             check_resume_matches(resolved_path, record)
         if args.check_only:
@@ -1256,9 +1366,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         llm_patch.install()
         policy_patch.install(policy_text)
-        install_attempt_log(run_dir, backup_root / spec.run_id if backup_root is not None else None)
-        if sealed:
-            quiet_tau2_progress()
+        install_attempt_log(run_dir, backup_root / spec.run_id if backup_root is not None else None,
+                            agent_digest)
+        quiet_tau2_progress()
         status, note = "complete", ""
         start = time.time()
         try:
@@ -1268,8 +1378,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 save_path=results_path,
                 save_dir=run_dir / "work",
                 evaluation_type=EvaluationType.ENV,
-                console_display=not sealed,  # per-conversation panels show each reward
+                console_display=False,  # per-conversation panels show each reward
             )
+        except llm_patch.NetworkStop as e:
+            status, note = "interrupted", ledger.scrub(str(e))[:300]
         except NonRetryableError as e:
             status, note = "quota_stop", ledger.scrub(str(e))[:300]
         except KeyboardInterrupt:

@@ -22,8 +22,12 @@ How the numbers are computed:
 - The sensitivity score leaves out the 7 tasks flagged at the `prereg` tag. Each exclusion applies only
   to its own score: tagged conversations leave n only in the score with removals, and flagged tasks
   only in the sensitivity score.
+- A conversation whose failed attempts in attempts.jsonl fall on 3 different UTC days is a failure for
+  good, even if a later resume finished it (DEVIATIONS.md, 2026-12-04). Stops and interrupts do not count.
 - The rerun check computes the gate again, counting as a failure every conversation that
-  attempts.jsonl shows with a failed attempt or more than one start.
+  attempts.jsonl shows with a failed attempt of a kind that comes from the conversation's own path
+  (RERUN_KINDS). It binds: the decision is GO only if the rerun check also says GO (DEVIATIONS.md,
+  2026-12-04). Simulator tags keep the outcome they had before the rerun check.
 
 Practice runs give development numbers only. Usage:
     uv run python -m gate.metrics v1 [--checker]
@@ -53,6 +57,15 @@ TAG_CAP = 0.10
 N_RESAMPLES = 10_000
 SEED = 300
 STOPS = ("user_stop", "agent_stop")
+# Failed attempts that come from the conversation's own path, which a rerun can step around: a request
+# too large for the free limits, a per-minute limit that never cleared (with one conversation at a time,
+# a request over the cap), an error the provider raised at once that the runner does not recognize, and
+# an error raised outside a model call. Not counted: overload and server errors, a lost connection or a
+# timeout (an interrupt since Dec 4), quota and key stops, Ctrl+C and a stopped process (DEVIATIONS.md,
+# 2026-12-04). A failed attempt with no kind recorded counts too: older logs did not record it.
+RERUN_KINDS = ("too_large", "rate_limited", "fatal", "other")
+# Failed attempts on this many different UTC days make a conversation a failure for good (PREREG.md section 4).
+FAILURE_DAYS = 3
 SIGNS = ("contradicts", "gives_up", "gives_away")  # PREREG.md section 4, simulator-caused failures
 
 
@@ -65,7 +78,7 @@ class Conversation:
     false_success: bool = False
     critical: bool = False
     signs: frozenset[str] = field(default_factory=frozenset)  # Aakash's simulator tags
-    rerun: bool = False  # attempts.jsonl: a failed attempt or more than one start
+    rerun: bool = False  # attempts.jsonl: a failed attempt of a kind in RERUN_KINDS
 
     @property
     def tagged(self) -> bool:
@@ -229,12 +242,26 @@ def gate(convs: list[Conversation], flagged: Iterable[str] = FLAGGED_TASKS) -> d
 
 
 def rerun_check(convs: list[Conversation], flagged: Iterable[str] = FLAGGED_TASKS) -> dict[str, Any]:
-    """The gate again, counting every rerun conversation as a failure (PREREG.md section 4)."""
-    strict = [Conversation(c.task_id, c.trial, c.success and not c.rerun, c.termination, c.false_success,
-                           c.critical, c.signs, c.rerun) for c in convs]
-    out = gate(strict, flagged)
+    """The gate again, counting every rerun conversation as a failure (PREREG.md section 4; DEVIATIONS.md,
+    2026-12-04). A tag keeps the outcome it had: a success turned into a failure here is tagged only for a
+    given-away answer, as before (phase 3 critique, m2)."""
+    def strict(c: Conversation) -> Conversation:
+        if not (c.rerun and c.success):
+            return c
+        signs = frozenset({"gives_away"}) & c.signs  # the only sign that counts on a success
+        return Conversation(c.task_id, c.trial, False, c.termination, c.false_success, c.critical, signs, c.rerun)
+
+    out = gate([strict(c) for c in convs], flagged)
     out["reruns"] = sum(c.rerun for c in convs)
     return out
+
+
+def binding_decision(convs: list[Conversation], flagged: Iterable[str] = FLAGGED_TASKS) -> dict[str, Any]:
+    """GO only if the gate and the rerun check both say GO (DEVIATIONS.md, 2026-12-04)."""
+    official, rerun = gate(convs, flagged), rerun_check(convs, flagged)
+    decision = "GO" if official["decision"] == rerun["decision"] == "GO" else "NO-GO"
+    return {"decision": decision, "gate": official, "rerun_check": rerun,
+            "rerun_check_changed_it": official["decision"] != decision}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -273,22 +300,35 @@ def kappa(a: list[bool], b: list[bool]) -> dict[str, Any]:
 # Runs
 
 
-def _reruns(run_dir: Path) -> set[tuple[str, int]]:
+def _failed_attempts(run_dir: Path) -> list[dict[str, Any]]:
+    """attempts.jsonl's fail lines that are failures of the conversation: not a stop or an interrupt."""
     path = run_dir / "attempts.jsonl"
     if not path.is_file():
-        return set()
-    starts: dict[tuple[str, int], int] = {}
-    failed: set[tuple[str, int]] = set()
+        return []
+    out = []
     for line in path.read_text().splitlines():
-        if not line.strip():
-            continue
-        e = json.loads(line)
-        key = (str(e["task_id"]), int(e.get("trial") or 0))
-        if e.get("event") == "start":
-            starts[key] = starts.get(key, 0) + 1
-        elif e.get("event") == "fail":
-            failed.add(key)
-    return failed | {k for k, v in starts.items() if v > 1}
+        if line.strip():
+            e = json.loads(line)
+            if e.get("event") == "fail" and not e.get("stop"):
+                out.append(e)
+    return out
+
+
+def _key(e: dict[str, Any]) -> tuple[str, int]:
+    return (str(e["task_id"]), int(e.get("trial") or 0))
+
+
+def _reruns(run_dir: Path) -> set[tuple[str, int]]:
+    """Conversations with a failed attempt of a kind in RERUN_KINDS, or of no recorded kind."""
+    return {_key(e) for e in _failed_attempts(run_dir) if e.get("kind", "other") in RERUN_KINDS}
+
+
+def _failed_for_good(run_dir: Path) -> set[tuple[str, int]]:
+    """Conversations whose failed attempts fall on FAILURE_DAYS different UTC days."""
+    days: dict[tuple[str, int], set[str]] = {}
+    for e in _failed_attempts(run_dir):
+        days.setdefault(_key(e), set()).add(str(e.get("utc") or "")[:10])
+    return {k for k, d in days.items() if len(d) >= FAILURE_DAYS}
 
 
 def load_run(run_id: str, checker: bool = False) -> list[Conversation]:
@@ -311,13 +351,14 @@ def load_run(run_id: str, checker: bool = False) -> list[Conversation]:
                              "whether it holds a false success is unknown. A person must label it first "
                              "(docs/checker_rules.md).")
     reruns = _reruns(run_dir)
+    for_good = _failed_for_good(run_dir)
     out = []
     for f in sorted((run_dir / "tasks").glob("*.json.gz"), key=lambda p: _task_order(p.name.split(".")[0])):
         d = json.loads(gzip.open(f).read())
         for sim in d["simulations"]:
             key = (str(d["task"]["id"]), int(sim.get("trial") or 0))
             end = sim.get("termination_reason")
-            out.append(Conversation(key[0], key[1], is_success(sim),
+            out.append(Conversation(key[0], key[1], is_success(sim) and key not in for_good,
                                     str(end.get("value", end) if isinstance(end, dict) else end),
                                     rerun=key in reruns, **found.get(key, {})))
     return out

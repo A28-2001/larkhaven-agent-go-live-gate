@@ -53,9 +53,13 @@ from gate.models import REPO_ROOT
 CHECKER_VERSION = "0.2"
 RUNS_DIR = REPO_ROOT / "data" / "runs"
 LABELS_PATH = REPO_ROOT / "data" / "labels" / "labels.jsonl"
-# Runs whose conversations are human labels (DEVIATIONS.md, 2026-12-02). The checker stays off them
-# until every conversation in them is labeled, so Aakash labels them blind.
-LABELED_RUN_PREFIXES = ("persona-", "fix-check")
+CONFIGS_DIR = REPO_ROOT / "configs"
+# The runs the checker and the judge may read freely: the practice runs the checker is built on
+# (DEVIATIONS.md, 2026-12-02). Every run is checked by its exact name, never by a name prefix.
+DEVELOPMENT_RUNS = ("v1", "smoke", "smoke-gemma", "smoke-gemma-2")
+# Runs whose conversations are human labels. The checker and the judge read one only once every
+# conversation in it, each task and trial, is labeled, so Aakash labels them blind (PREREG.md section 7).
+LABELED_RUNS = ("persona-vague", "persona-pushy", "fix-check")
 
 WRITE_ACTIONS = {
     "cancel_pending_order": "cancel",
@@ -1142,19 +1146,38 @@ def _labeled_conversations() -> set[tuple[str, str, int]]:
     return out
 
 
+def _expected_conversations(run_id: str, task_ids: list[str]) -> set[tuple[str, int]]:
+    """Every (task, trial) of a run, from its task files and the trials in its resolved config."""
+    import yaml
+
+    path = CONFIGS_DIR / f"{run_id}.resolved.yaml"
+    if not path.is_file():
+        raise SystemExit(f"Refusing {run_id}: configs/{path.name} is missing, so the run's conversations are unknown.")
+    trials = int((yaml.safe_load(path.read_text()) or {}).get("trials") or 0)
+    if trials < 1:
+        raise SystemExit(f"Refusing {run_id}: configs/{path.name} gives no number of trials.")
+    return {(t, trial) for t in task_ids for trial in range(trials)}
+
+
 def conversations(run_id: str) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """(task, simulation) pairs of a run, from its per-task files, in numeric task order."""
     run_dir = RUNS_DIR / run_id
     sealed = {d.resolve() for d in sealed_guard.sealed_run_dirs(RUNS_DIR)}
     if (run_dir / ".gitignore").is_file() or run_dir.resolve() in sealed:
         raise SystemExit(f"Refusing {run_id}: it is sealed (PREREG.md section 3).")
+    if run_id not in DEVELOPMENT_RUNS + LABELED_RUNS:
+        raise SystemExit(f"Refusing {run_id}: the checker and the judge read only the practice runs the checker is "
+                         f"built on ({', '.join(DEVELOPMENT_RUNS)}), and a labeled run ({', '.join(LABELED_RUNS)}) "
+                         "once every conversation in it is labeled. The final run is read only after Aakash's "
+                         "first-pass labels of it are committed (DEVIATIONS.md, 2026-12-03).")
     files = sorted((run_dir / "tasks").glob("*.json.gz"), key=lambda p: int(p.name.split(".")[0]))
     if not files:
         raise SystemExit(f"No per-task files in {run_dir / 'tasks'}.")
-    if run_id.startswith(LABELED_RUN_PREFIXES):
-        # Checked before any conversation file is opened.
-        labeled = {t for (r, t, _) in _labeled_conversations() if r == run_id}
-        missing = [f.name.split(".")[0] for f in files if f.name.split(".")[0] not in labeled]
+    if run_id in LABELED_RUNS:
+        # Checked before any conversation file is opened, by task and by trial.
+        expected = _expected_conversations(run_id, [f.name.split(".")[0] for f in files])
+        labeled = {(t, trial) for (r, t, trial) in _labeled_conversations() if r == run_id}
+        missing = expected - labeled
         if missing:
             raise SystemExit(f"Refusing {run_id}: {len(missing)} of its conversations are not labeled yet. Aakash "
                              "labels them before any checker output exists (PREREG.md section 7).")

@@ -381,16 +381,33 @@ def _run_folder(base, name, sealed=False):
 def test_the_checker_refuses_sealed_runs_and_unlabeled_label_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(svd, "RUNS_DIR", tmp_path)
     monkeypatch.setattr(svd, "LABELS_PATH", tmp_path / "labels.jsonl")
+    monkeypatch.setattr(svd, "CONFIGS_DIR", tmp_path)
     _run_folder(tmp_path, "final", sealed=True)
     with pytest.raises(SystemExit, match="sealed"):
         svd.conversations("final")
     _run_folder(tmp_path, "persona-vague")
-    with pytest.raises(SystemExit, match="not labeled yet"):
+    with pytest.raises(SystemExit, match="resolved.yaml is missing"):
         svd.conversations("persona-vague")  # refused before any conversation file is opened
-    (tmp_path / "labels.jsonl").write_text(json.dumps({"run_id": "persona-vague", "task_id": "3", "trial": 0}) + "\n")
+    (tmp_path / "persona-vague.resolved.yaml").write_text("run_id: persona-vague\ntrials: 2\n")
+    with pytest.raises(SystemExit, match="2 of its conversations are not labeled yet"):
+        svd.conversations("persona-vague")
+    label = {"run_id": "persona-vague", "task_id": "3", "trial": 0}
+    (tmp_path / "labels.jsonl").write_text(json.dumps(label) + "\n")
+    with pytest.raises(SystemExit, match="1 of its conversations are not labeled yet"):
+        svd.conversations("persona-vague")  # the guard counts trials, not only tasks (critique 2, #6)
+    (tmp_path / "labels.jsonl").write_text(json.dumps(label) + "\n" + json.dumps(label | {"trial": 1}) + "\n")
     (tmp_path / "persona-vague" / "tasks" / "3.json.gz").write_bytes(
         gzip.compress(json.dumps({"task": {"id": "3"}, "simulations": [{"trial": 0, "messages": []}]}).encode()))
     assert [t["id"] for t, _ in svd.conversations("persona-vague")] == ["3"]
+
+
+@pytest.mark.parametrize("run", ["final", "fix-check-2", "persona-new", "anything"])
+def test_the_checker_reads_no_run_it_does_not_know_by_name(run, tmp_path, monkeypatch):
+    """A labeled run under a new name, or the final run once unsealed, is refused by name (M3)."""
+    monkeypatch.setattr(svd, "RUNS_DIR", tmp_path)
+    _run_folder(tmp_path, run)
+    with pytest.raises(SystemExit, match="read only the practice runs"):
+        svd.conversations(run)
 
 
 def test_the_practice_runs_give_the_known_findings():

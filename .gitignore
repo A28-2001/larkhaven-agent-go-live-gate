@@ -25,3 +25,29 @@ data/runs/*/.runner.lock
 
 # Label views (gate.labels show): rebuilt on demand, never committed.
 data/labels/view/
+
+# Sealed runs, a second guard (PREREG.md section 3; Dec 2 critique, #5). Each sealed run folder also gets
+# its own .gitignore from gate.runner, but git clean -fd, git stash -u or checking out an older commit can
+# delete that file. These lines keep everything but the 5 public files out of git either way. Remove them
+# only after the final run is done, when the sealed files are published.
+data/runs/v1-baseline/*
+!data/runs/v1-baseline/.gitignore
+!data/runs/v1-baseline/score.json
+!data/runs/v1-baseline/tasks.sha256
+!data/runs/v1-baseline/run_info.json.gz
+!data/runs/v1-baseline/api_stats.jsonl
+data/runs/final/*
+!data/runs/final/.gitignore
+!data/runs/final/score.json
+!data/runs/final/tasks.sha256
+!data/runs/final/run_info.json.gz
+!data/runs/final/api_stats.jsonl
+
+# Labeled practice runs: held out of git until all 35 remaining labels are done (DEVIATIONS.md, 2026-12-04).
+# Their per-conversation files hold scores. Remove these lines when they are committed.
+data/runs/persona-vague/
+data/runs/persona-pushy/
+data/runs/fix-check/
+configs/persona-vague.resolved.yaml
+configs/persona-pushy.resolved.yaml
+configs/fix-check.resolved.yaml

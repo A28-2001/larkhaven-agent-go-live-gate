@@ -84,3 +84,22 @@ def test_the_fixes_name_no_tool_the_agent_does_not_have():
     names = {t.name for t in built.tools}
     assert "calculate" in names
     assert "calculate tool" in agent.FIXES
+
+
+def test_the_fix_check_reruns_v1_with_the_same_settings():
+    """Only the agent differs between v1 and the fix check (SPEC.md section 9; seed 300 by Aakash, Dec 4)."""
+    from gate.runner import load_spec
+
+    v1, fix = load_spec(Path("configs/v1.yaml")), load_spec(Path("configs/fix-check.yaml"))
+    assert fix.run_id == "fix-check"
+    assert fix.model_dump(exclude={"run_id", "purpose"}) == v1.model_dump(exclude={"run_id", "purpose"})
+    assert fix.seed == 300 and len(fix.task_ids) == 30
+
+
+def test_the_label_queue_and_the_checker_know_the_fix_check_by_its_exact_name():
+    from gate import labels, said_vs_did
+    from gate.runner import LABELED_RUNS, load_spec
+
+    assert labels.FIX_CHECK_RUN == load_spec(Path("configs/fix-check.yaml")).run_id
+    assert labels.fix_check_tasks() == sorted(load_spec(Path("configs/fix-check.yaml")).task_ids, key=int)
+    assert said_vs_did.LABELED_RUNS == LABELED_RUNS == (*labels.QUEUE_RUNS, labels.FIX_CHECK_RUN)

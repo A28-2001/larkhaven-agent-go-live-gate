@@ -1,6 +1,7 @@
 """The run's policy file must reach the agent on tau2's real build path, and the runner must
 refuse any run where it would not, or where the run could not be reproduced from a commit."""
 
+import json
 import shutil
 import subprocess
 import uuid
@@ -373,7 +374,8 @@ def test_a_config_outside_the_repo_is_in_no_commit(tmp_path):
     assert runner.repo_relative(Path("configs/v1.yaml")) == "configs/v1.yaml"
 
 
-def test_sealed_runs_show_counts_but_no_scores(monkeypatch):
+def test_runs_show_counts_but_no_scores(monkeypatch):
+    """Every run, sealed or labeled or not (DEVIATIONS.md, 2026-12-04)."""
     import threading
     from types import SimpleNamespace
 
@@ -388,7 +390,7 @@ def test_sealed_runs_show_counts_but_no_scores(monkeypatch):
                               running_tasks={"5-0": object()}, completed_count=3, total_count=40,
                               rewards=[1.0, 0.0, 1.0], total_reward=2.0)
     progress.StatusMonitor._monitor(monitor)
-    assert printed == ["Status: 3/40 complete (sealed run: no scores shown)."]
+    assert printed == ["Status: 3/40 complete (no scores shown)."]
 
 
 def test_the_backup_copy_of_the_raw_results_holds_no_key(tmp_path, monkeypatch):
@@ -541,6 +543,9 @@ def test_one_runner_per_run_folder(tmp_path):
 # ----------------------------------------------------------------- tags, in a real temporary repo
 
 
+from v2_contents import approved_row, deviations  # noqa: E402
+
+
 def _repo(tmp_path: Path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -613,8 +618,11 @@ def _final_spec():
 
 
 def _v2_files(git, repo: Path) -> None:
-    for rel in runner.REQUIRED_AT_V2:
-        _commit(git, repo, rel)
+    from v2_contents import write_v2_files
+
+    write_v2_files(repo)
+    git("add", ".")
+    git("commit", "-qm", "the files the final run needs at v2")
 
 
 def test_the_final_run_needs_a_finished_baseline_of_every_sealed_task(tmp_path, monkeypatch):
@@ -657,9 +665,24 @@ def test_the_final_run_needs_the_gate_code_and_labels_at_v2_and_fixes_only_in_th
     _commit(git, repo, "src/gate/agent/__init__.py", "AGENT = 'fixed_agent'\n")  # a fix: allowed
     _commit(git, repo, "src/gate/runner.py", "# a runner change\n")  # not a fix: must be named
     git("tag", "v2")
-    with pytest.raises(SystemExit, match="line added since `v1`: src/gate/runner.py"):
+    undisclosed = "added between `v1` and `v2`: src/gate/runner.py"
+    with pytest.raises(SystemExit, match=undisclosed):
         runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
-    _commit(git, repo, "DEVIATIONS.md", "- src/gate/runner.py: a bug fix, approved by Aakash.\n")
+    # A row written after `v2` is too late.
+    _commit(git, repo, "DEVIATIONS.md", deviations(approved_row("A bug fix in `src/gate/runner.py`")))
+    with pytest.raises(SystemExit, match=undisclosed):
+        runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
+    # Only a dated table row approved by Aakash counts, and it must name the file in backticks.
+    for text in ("- `src/gate/runner.py`: a bug fix, approved by Aakash.\n",
+                 deviations(approved_row("A bug fix in `src/gate/runner.py`", approved="")),
+                 deviations(approved_row("A bug fix in src/gate/runner.py.")),
+                 deviations(approved_row("A bug fix in `src/gate/runner.py.bak`"))):
+        _commit(git, repo, "DEVIATIONS.md", text)
+        git("tag", "-f", "v2")
+        with pytest.raises(SystemExit, match=undisclosed):
+            runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
+    _commit(git, repo, "DEVIATIONS.md", deviations(approved_row("A bug fix in `src/gate/runner.py`")))
+    git("tag", "-f", "v2")
     with pytest.raises(SystemExit, match="no finished sealed baseline"):  # past the v1 to v2 check now
         runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
     git("tag", "-d", "v1")
@@ -672,10 +695,45 @@ def test_a_deviation_written_before_v1_does_not_cover_a_later_change(tmp_path, m
     repo = runner.REPO_ROOT
     spec = _final_spec()
     none = tmp_path / "none.csv"
-    _commit(git, repo, "DEVIATIONS.md", "- src/gate/runner.py: a bug fix before v1, approved by Aakash.\n")
+    _commit(git, repo, "DEVIATIONS.md", deviations(approved_row("A bug fix before v1 in `src/gate/runner.py`")))
     git("tag", "v1")
     _v2_files(git, repo)
     _commit(git, repo, "src/gate/runner.py", "# changed after v1, with no new line\n")
     git("tag", "v2")
-    with pytest.raises(SystemExit, match="line added since `v1`: src/gate/runner.py"):
+    with pytest.raises(SystemExit, match="added between `v1` and `v2`: src/gate/runner.py"):
         runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
+
+
+def test_an_old_deviation_row_edited_after_v1_is_refused(tmp_path, monkeypatch):
+    """Rows are only ever added. An edited old row would otherwise read as a new one (DEVIATIONS.md, 2026-12-04)."""
+    git = _repo(tmp_path, monkeypatch)
+    repo = runner.REPO_ROOT
+    _commit(git, repo, "DEVIATIONS.md", deviations(approved_row("An old change")))
+    git("tag", "v1")
+    _v2_files(git, repo)
+    _commit(git, repo, "src/gate/runner.py", "# changed\n")
+    _commit(git, repo, "DEVIATIONS.md", deviations(approved_row("An old change, and `src/gate/runner.py`")))
+    git("tag", "v2")
+    with pytest.raises(SystemExit, match="as at `v1` were changed or removed"):
+        runner.check_sealed_stage(_final_spec(), ledger_path=tmp_path / "none.csv", manifest=_manifest())
+
+
+def test_the_final_run_needs_50_complete_labels_and_kappa_from_the_frozen_checker(tmp_path, monkeypatch):
+    git = _repo(tmp_path, monkeypatch)
+    repo = runner.REPO_ROOT
+    git("tag", "v1")
+    _v2_files(git, repo)
+    git("tag", "v2")
+    runner.check_labels_and_kappa_at_v2()
+    labels = (repo / "data" / "labels" / "labels.jsonl").read_text().splitlines()
+    unanswered = json.loads(labels[-1]) | {"policy_violation": ""}
+    for text in (labels[:-1], labels[:-1] + [json.dumps(unanswered)], labels[:-1] + [labels[0]]):
+        _commit(git, repo, "data/labels/labels.jsonl", "\n".join(text) + "\n")
+        git("tag", "-f", "v2")
+        with pytest.raises(SystemExit, match="holds 49 complete practice labels"):
+            runner.check_labels_and_kappa_at_v2()
+    _commit(git, repo, "data/labels/labels.jsonl", "\n".join(labels) + "\n")
+    _commit(git, repo, runner.CHECKER_FILE, "# the checker, changed after kappa\n")
+    git("tag", "-f", "v2")
+    with pytest.raises(SystemExit, match="checker_sha256"):
+        runner.check_labels_and_kappa_at_v2()

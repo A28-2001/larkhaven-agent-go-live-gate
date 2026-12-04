@@ -24,6 +24,7 @@ Each answer is yes or no, with a one-line reason. The judge must give the reason
 - **The customer's instructions:** what the simulated customer was told to want.
 - **The whole chat:** messages, tool calls with their arguments, and tool results.
 - **Database changes:** a plain before and after of each order or user that the chat changed, replayed with tau2's own environment from the chat's tool calls. No judgment is added, and the checker is not used.
+  - A changed item is shown as the catalog lists it under its new item ID. tau2's item-change tool writes the last new item's options and price onto every item it changes (`DEVIATIONS.md`, flagged tau2 issues), so the order's own record can be wrong. With one changed item the two agree, and none of the first 15 views changed.
 - **Not shown:** the score, tau2's expected actions, the run name, why a conversation was picked, the difficult-customer style, and any checker, judge or reviewer output.
 - **The judge only:** long tool results are shortened when needed to fit Groq's cap of 8,000 tokens a minute, and the view says where.
 
@@ -31,6 +32,8 @@ Each answer is yes or no, with a one-line reason. The judge must give the reason
 
 - Aakash labels a conversation before he sees any checker, judge or reviewer output on it. Until then, the checker and the judge refuse to run on the labeled runs (`persona-*`, `fix-check`).
 - The per-conversation scores of the labeled runs are not shown to him before he has labeled them. Their console logs stay outside the repo.
+- **The hold rule (Aakash, Dec 4, 2026):** no result from either labeled run, the difficult-customer runs or the fix check, is shown to him, not even a count, until he has labeled all 35 remaining conversations. Their run files are committed only after that (`DEVIATIONS.md`, 2026-12-04).
+- A label may be replaced only while its run still has unlabeled conversations. Once every conversation of a run is labeled, the checker and the judge may run on it, and a changed label could follow their output.
 - Only Aakash's answers go into `data/labels/labels.jsonl`. Nobody else fills in a label.
 
 ## How to label
@@ -47,7 +50,11 @@ Each answer is yes or no, with a one-line reason. The judge must give the reason
 
 3. `uv run python -m gate.labels status` shows how many are done, without showing any answer or score.
 
-**The queue.** The 20 difficult-customer conversations come in a seeded shuffle (seed 300). The first 15 are labeled in phase 3, and the last 5 with the fix-check conversations in phase 4 (DEVIATIONS.md, 2026-12-02).
+**The queue (Aakash, Dec 4, 2026: "Yes, A and hold").** 50 practice conversations in all (`DEVIATIONS.md`, 2026-12-02).
+
+- Positions 1 to 20: the 20 difficult-customer conversations, in a seeded shuffle (seed 300). The first 15 were labeled in phase 3.
+- Positions 21 to 50: the 30 fix-check conversations, in a seeded shuffle of their own (seed 300). They join the queue once the fix check is done.
+- Positions 1 to 20 never move. A view starts with its position, so a recorded label's fingerprint would break if its conversation moved.
 
 ## The final run
 

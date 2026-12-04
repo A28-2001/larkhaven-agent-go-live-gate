@@ -1,0 +1,20 @@
+run_id: fix-check
+purpose: v2 agent, after one round of fixes, on the same 30 practice tasks as v1 (SPEC.md section 9). It confirms the
+  fixes and catches regressions. Its 30 conversations are human labels 21 to 50, labeled blind (DEVIATIONS.md,
+  2026-12-02 and 2026-12-04).
+split: train
+# The 30 v1 practice tasks, all of them, not only the failures (SPEC.md section 9).
+task_ids: [3, 4, 7, 10, 20, 23, 25, 28, 29, 31, 43, 50, 58, 63, 67, 75, 76, 78, 81, 84, 88, 89, 91, 92, 96, 104, 107, 109, 112, 113]
+trials: 1
+# Seed 300, as v1 (PREREG.md section 2). The seed picks each simulated customer's persona, so every task keeps
+# v1's customer and a newly passed task points to the fixes (decided by Aakash, Dec 4, 2026).
+seed: 300
+# Same models and settings as configs/v1.yaml. tests/test_agent.py checks it.
+agent: {model: gemini/gemma-4-31b-it, args: {temperature: 0.0}}
+user: {model: gemini/gemini-3.5-flash-lite, args: {temperature: 0.0, reasoning_effort: medium}}
+max_concurrency: 1
+max_steps: 200
+max_errors: 10
+max_retries: 2
+retry_delay: 30
+policy_file: client/policy.md
