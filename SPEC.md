@@ -4,6 +4,8 @@ Project spec for Claude Code. Owner: Aakash Mehta. Written Nov 23, 2026. Revised
 
 Read this whole file before writing any code. When something here conflicts with the current tau2-bench docs or a provider's current docs, the docs win: tell Aakash what changed and log it in `DEVIATIONS.md`.
 
+**Since the `prereg` tag, `DEVIATIONS.md` holds every change, and where this file and `DEVIATIONS.md` differ, `DEVIATIONS.md` wins.** For example, the said-vs-did checker no longer decides the false-success gate: Aakash's labels do (row 2026-12-03).
+
 ---
 
 ## 1. What we are building

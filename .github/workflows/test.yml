@@ -4,14 +4,18 @@ on:
   push:
   pull_request:
 
+# The tests only read the repo. Nothing here needs more (Dec 3 critique, #9).
+permissions:
+  contents: read
+
 jobs:
   pytest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      # Each action is pinned to one commit, so a moved tag cannot change what runs (Dec 3 critique, #9).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           submodules: true
-      # setup-uv stopped moving major tags at v8, so it is pinned to one immutable release.
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
       - run: uv sync --locked
       - run: uv run pytest -q
