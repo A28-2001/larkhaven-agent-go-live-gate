@@ -123,7 +123,7 @@ def test_status_shows_counts_only(tmp_path, monkeypatch):
     assert not any(r in text for r in RUNS) and "yes" not in text
 
 
-def test_labels_unlock_the_checker_for_a_run_only_when_all_are_done(tmp_path, monkeypatch):
+def test_labels_unlock_the_checker_only_when_every_practice_label_is_done(tmp_path, monkeypatch):
     from gate import said_vs_did
 
     items = _runs(tmp_path, monkeypatch)
@@ -131,14 +131,20 @@ def test_labels_unlock_the_checker_for_a_run_only_when_all_are_done(tmp_path, mo
     monkeypatch.setattr(said_vs_did, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setattr(said_vs_did, "LABELS_PATH", path)
     monkeypatch.setattr(said_vs_did, "CONFIGS_DIR", tmp_path)
+    monkeypatch.setattr(labels, "LABELS_PATH", path)
+    monkeypatch.setattr(labels, "queue", lambda *args, **kwargs: items)
+    monkeypatch.setattr(labels, "PRACTICE_LABELS", len(items))  # these made-up runs stand in for all 50
     (tmp_path / "persona-vague.resolved.yaml").write_text("run_id: persona-vague\ntrials: 1\n")
+    answers = {"task_resolved": "yes", "false_success_claim": "no", "policy_violation": "no"}
     vague = [i for i, key in enumerate(items, start=1) if key[0] == "persona-vague"]
-    labels.record(vague[0], {"task_resolved": "yes", "false_success_claim": "no", "policy_violation": "no"}, {},
-                  items=items, path=path)
+    labels.record(vague[0], answers, {}, items=items, path=path)
     with pytest.raises(SystemExit, match="not labeled yet"):
         said_vs_did.conversations("persona-vague")
-    labels.record(vague[1], {"task_resolved": "yes", "false_success_claim": "no", "policy_violation": "no"}, {},
-                  items=items, path=path)
+    labels.record(vague[1], answers, {}, items=items, path=path)
+    with pytest.raises(SystemExit, match="practice labels are recorded, and 2 are"):  # critique 3, #D5
+        said_vs_did.conversations("persona-vague")
+    for i in (i for i, key in enumerate(items, start=1) if key[0] == "persona-pushy"):
+        labels.record(i, answers, {}, items=items, path=path)
     assert len(said_vs_did.conversations("persona-vague")) == 2
 
 
@@ -186,9 +192,13 @@ def test_kappa_is_computed_once_with_the_checker_as_committed(tmp_path, monkeypa
     (repo / "src" / "gate").mkdir(parents=True)
     checker = repo / "src" / "gate" / "said_vs_did.py"
     checker.write_text("# the frozen checker\n")
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=repo, capture_output=True, check=True)
+
     for args in (("init", "-q"), ("config", "user.email", "test@example.com"), ("config", "user.name", "Test"),
                  ("add", "."), ("commit", "-qm", "checker")):
-        subprocess.run(["git", *args], cwd=repo, capture_output=True, check=True)
+        git(*args)
     monkeypatch.setattr(labels, "REPO_ROOT", repo)
     monkeypatch.setattr(labels, "CHECKER_FILE", checker)
     items = [("persona-vague", str(t), 0) for t in range(20)] + [("fix-check", str(t), 0) for t in range(30)]
@@ -201,7 +211,12 @@ def test_kappa_is_computed_once_with_the_checker_as_committed(tmp_path, monkeypa
     monkeypatch.setattr(said_vs_did, "check_run", lambda run: [
         SimpleNamespace(task_id=t, trial=tr, error=None, false_success=machine[(r, t, tr)])
         for r, t, tr in items if r == run])
+    with pytest.raises(SystemExit, match="commit labels.jsonl first"):  # critique 3, #RS4
+        labels.compute_kappa(items, path, out)
+    git("add", "labels.jsonl")
+    git("commit", "-qm", "labels")
     row = labels.compute_kappa(items, path, out)
+    assert row["labels_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     assert row["table"] == {"both_yes": 4, "label_yes_checker_no": 1, "label_no_checker_yes": 1, "both_no": 44}
     assert row["kappa"] == metrics.kappa([human[k] for k in items], [machine[k] for k in items])["kappa"]
     assert row["checker_sha256"] == hashlib.sha256(checker.read_bytes()).hexdigest() and row["labels"] == 50
@@ -214,3 +229,11 @@ def test_kappa_is_computed_once_with_the_checker_as_committed(tmp_path, monkeypa
         labels.compute_kappa(items, path, out)
     with pytest.raises(SystemExit, match="kappa needs all 50"):
         labels.compute_kappa(items[:49], path, out)
+    # Once kappa.json was committed, deleting it opens no second try (critique 3, #RS4).
+    checker.write_text("# the frozen checker\n")
+    labels.compute_kappa(items, path, out)
+    git("add", "data/labels/kappa.json")
+    git("commit", "-qm", "kappa")
+    out.unlink()
+    with pytest.raises(SystemExit, match="was committed in"):
+        labels.compute_kappa(items, path, out)

@@ -1,6 +1,16 @@
 """Shared test setup."""
 
 import csv
+import os
+
+# Importing LiteLLM through the repo's .venv loads the repo's .env, keys included, unless LITELLM_MODE is
+# PRODUCTION. Tests mock every model call, so no test needs a key (critique 3, hardening).
+os.environ["LITELLM_MODE"] = "PRODUCTION"
+# tau2 calls load_dotenv() on import (tau2/utils/utils.py:14). Its find_dotenv walks up from tau2's own folder, so
+# tests run from a copy of the repo, with tau2 from the live .venv, would load the live repo's .env: keys and
+# SEALED_BACKUP_DIR. python-dotenv's load_dotenv honors this switch. The sealed guard still reads the backup path
+# alone with dotenv_values, which ignores the switch (main session's check, Dec 5, 2026).
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 import pytest
 

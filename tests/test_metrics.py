@@ -206,6 +206,78 @@ def test_metrics_refuse_a_sealed_run(tmp_path, monkeypatch):
         m.load_run("final")
 
 
+def test_metrics_refuse_a_sealed_run_by_name_without_its_marker(tmp_path, monkeypatch):
+    """Critique 3, #D4: the marker can vanish (`git clean -fd`), and the name still seals the run."""
+    monkeypatch.setattr(m, "RUNS_DIR", tmp_path)
+    for run in ("final", "v1-baseline"):
+        (tmp_path / run / "tasks").mkdir(parents=True)
+        with pytest.raises(SystemExit, match="sealed"):
+            m.load_run(run)
+
+
+def _labeled_runs(tmp_path, monkeypatch, recorded):
+    """Made-up labeled runs that would score, and a label file holding `recorded` of the 50 labels."""
+    import gzip
+    import json
+
+    from gate import labels
+
+    monkeypatch.setattr(m, "RUNS_DIR", tmp_path)
+    sim = {"trial": 0, "termination_reason": "user_stop", "reward_info": {"reward": 1.0}}
+    for run in labels.LABELED_RUNS:
+        (tmp_path / run / "tasks").mkdir(parents=True)
+        (tmp_path / run / "tasks" / "1.json.gz").write_bytes(
+            gzip.compress(json.dumps({"task": {"id": "1"}, "simulations": [sim]}).encode()))
+    items = ([("persona-vague", str(t), 0) for t in range(1, 11)] + [("persona-pushy", str(t), 0) for t in range(1, 11)]
+             + [("fix-check", str(t), 0) for t in range(1, 31)])
+    monkeypatch.setattr(labels, "queue", lambda *a, **k: list(items))
+    path = tmp_path / "labels.jsonl"
+    path.write_text("".join(json.dumps({"run_id": r, "task_id": t, "trial": n}) + "\n" for r, t, n in items[:recorded]))
+    monkeypatch.setattr(labels, "LABELS_PATH", path)
+    return path
+
+
+@pytest.mark.parametrize("recorded", [0, 15, 49])
+def test_gate_metrics_shows_no_labeled_run_until_all_50_labels_exist(tmp_path, monkeypatch, capsys, recorded):
+    """Critique 3, #CS3: `gate.metrics fix-check` printed task success with no labels, during the hold."""
+    from gate import labels
+
+    _labeled_runs(tmp_path, monkeypatch, recorded)
+    for run in labels.LABELED_RUNS:
+        for argv in ([run], [run, "--checker"]):
+            with pytest.raises(SystemExit, match=f"until all 50 practice labels are recorded, and {recorded} are"):
+                m.main(argv)
+    assert capsys.readouterr().out == ""
+
+
+def test_a_replaced_label_is_not_counted_twice(tmp_path, monkeypatch):
+    path = _labeled_runs(tmp_path, monkeypatch, 49)
+    path.write_text(path.read_text() + path.read_text().splitlines()[0] + "\n")  # 50 lines, 49 conversations
+    with pytest.raises(SystemExit, match="and 49 are"):
+        m.load_run("fix-check")
+
+
+def test_an_unfinished_labeled_run_holds_them_all(tmp_path, monkeypatch):
+    from gate import labels
+
+    _labeled_runs(tmp_path, monkeypatch, 50)
+
+    def not_done(*args, **kwargs):
+        raise SystemExit("persona-vague is not done")
+
+    monkeypatch.setattr(labels, "queue", not_done)
+    with pytest.raises(SystemExit, match="and 0 are"):
+        m.load_run("persona-pushy")
+
+
+def test_the_labeled_runs_open_once_all_50_labels_exist(tmp_path, monkeypatch):
+    from gate import labels
+
+    _labeled_runs(tmp_path, monkeypatch, 50)
+    for run in labels.LABELED_RUNS:
+        assert [c.success for c in m.load_run(run)] == [True]
+
+
 def test_a_conversation_the_checker_cannot_replay_stops_the_score(tmp_path, monkeypatch):
     # Fail closed: a conversation the checker cannot read is not counted as clean (critique round, Dec 3, 2026).
     import gzip
@@ -358,6 +430,12 @@ def scored_repo(tmp_path, monkeypatch):
         (tmp_path / rel).write_text(f"# {rel} as frozen\n")
     (tmp_path / "configs").mkdir()
     shutil.copy(REPO_ROOT / "configs" / "sealed.yaml", tmp_path / "configs" / "sealed.yaml")
+    (tmp_path / "data" / "labels").mkdir(parents=True)
+    practice = b'{"run_id": "fix-check", "task_id": "1", "trial": 0}\n'
+    (tmp_path / "data" / "labels" / "labels.jsonl").write_bytes(practice)
+    (tmp_path / "data" / "labels" / "kappa.json").write_text(json.dumps({
+        "checker_sha256": hashlib.sha256(b"# src/gate/said_vs_did.py as frozen\n").hexdigest(),
+        "labels_sha256": hashlib.sha256(practice).hexdigest(), "kappa": 0.8}))
     git("add", ".")
     git("commit", "-qm", "v2")
     git("tag", "v2")
@@ -403,6 +481,7 @@ def test_the_final_score_is_go_only_when_everything_holds(scored_repo):
     out = m.final(now=scored_repo.now)
     assert out["decision"] == "GO" and out["reasons"] == []
     assert out["gate"]["success"]["conversations"] == 80 and out["baseline_vs_final"]["tasks"] == 40
+    assert out["kappa"]["kappa"] == 0.8  # reported from `v2`, after its hashes are checked
     scored_repo.reviewed[("final", "5", 1)]["identity_violation"] = True
     out = m.final(now=scored_repo.now)
     assert out["decision"] == "NO-GO" and any("critical failure" in r for r in out["reasons"])
@@ -423,4 +502,113 @@ def test_the_final_score_refuses_a_checker_not_frozen_at_v2(scored_repo, monkeyp
 
     monkeypatch.setattr(fl, "checker_results", lambda path=None: {})
     with pytest.raises(SystemExit, match="checker's output"):
+        m.final(now=scored_repo.now)
+
+
+# --- More routes through gate.metrics.final (critique 3, #D12) ----------------------------------------
+
+
+def test_a_label_entry_after_the_deadline_makes_the_score_no_go(scored_repo, monkeypatch):
+    from gate import final_labels as fl
+
+    monkeypatch.setattr(fl, "entries", lambda path=None: [{"utc": "2026-12-12T00:00:00+00:00"},
+                                                          {"utc": "2026-12-24T00:00:00+00:00"},  # on the dot: in time
+                                                          {"utc": "2026-12-24T00:00:01+00:00"}])
+    out = m.final(now=scored_repo.now)
+    assert out["decision"] == "NO-GO"
+    assert out["reasons"] == ["1 label entries came after the deadline, 2026-12-24"]
+
+
+def test_seven_start_days_with_nothing_finished_make_the_score_no_go(scored_repo):
+    import datetime as dt
+    import subprocess
+
+    prereg = dt.datetime.fromisoformat(subprocess.run(
+        ["git", "log", "-1", "--format=%cI", "prereg"], cwd=m.REPO_ROOT, capture_output=True, text=True,
+        check=True).stdout.strip())
+    day = lambda d: (prereg + dt.timedelta(days=d)).astimezone(dt.timezone.utc).replace(hour=12, minute=0, second=0)
+    lines = ["timestamp_utc,run_id,status,wall_seconds,conversations_done"]
+    lines += [f"{day(d).isoformat()},final,interrupted,3600,0" for d in range(1, 8)]
+    lines.append(f"{day(8).isoformat()},final,complete,3600,80")
+    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    out = m.final(now=scored_repo.now)
+    assert out["decision"] == "NO-GO" and len(out["reasons"]) == 1
+    assert out["reasons"][0].startswith("the runner started on 7 days with no conversation finished: ")
+    lines.insert(4, f"{day(3).isoformat()},final,interrupted,3600,1")  # one conversation finished on day 3
+    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    assert m.final(now=scored_repo.now)["decision"] == "GO"
+
+
+@pytest.mark.parametrize("mark", ["policy_mismatch", "unfrozen_code"])
+def test_a_void_final_run_is_no_go(scored_repo, monkeypatch, mark):
+    from gate import final_labels as fl
+
+    assert mark in fl.VOID_MARKS
+    monkeypatch.setattr(fl, "final_done", lambda ledger_path=None: {"status": f"complete+{mark}",
+                                                                   "timestamp_utc": "2026-12-09T03:00:00+00:00"})
+    assert m.final(now=scored_repo.now) == {"decision": "NO-GO",
+                                            "reasons": ["the final run is void (PREREG.md section 3)"]}
+
+
+def test_the_score_refuses_a_final_run_that_is_not_done(scored_repo, monkeypatch):
+    from gate import final_labels as fl
+
+    monkeypatch.setattr(fl, "final_done", lambda ledger_path=None: None)
+    with pytest.raises(SystemExit, match="the final run is not done"):
+        m.final(now=scored_repo.now)
+
+
+def test_the_score_refuses_task_files_that_do_not_match_their_fingerprints(scored_repo, monkeypatch):
+    from gate import ledger
+
+    monkeypatch.setattr(ledger, "verify_fingerprints", lambda run_dir, ref=None: ["tasks/5.json.gz"])
+    with pytest.raises(SystemExit, match="1 final-run task files do not match their committed fingerprints"):
+        m.final(now=scored_repo.now)
+
+
+@pytest.mark.parametrize("trials", [(0,), (0, 1, 2)])
+def test_the_score_refuses_a_wrong_count_of_conversations(scored_repo, trials):
+    import gzip
+    import json
+
+    f = sorted((m.RUNS_DIR / "final" / "tasks").glob("*.json.gz"))[0]
+    sims = [{"trial": tr, "termination_reason": "user_stop", "reward_info": {"reward": 1.0}} for tr in trials]
+    f.write_bytes(gzip.compress(json.dumps({"task": {"id": f.name.split(".")[0]}, "simulations": sims}).encode()))
+    with pytest.raises(SystemExit, match=f"holds {79 if len(trials) == 1 else 81} conversations, not the 80"):
+        m.final(now=scored_repo.now)
+
+
+def test_the_score_refuses_a_frozen_file_changed_since_v2(scored_repo):
+    (m.REPO_ROOT / "docs" / "labeling.md").write_text("changed after v2\n")
+    with pytest.raises(SystemExit, match="labeling.md is not as it was at `v2`"):
+        m.final(now=scored_repo.now)
+
+
+def _retag_v2(*args_list):
+    import subprocess
+
+    for args in (*args_list, ("tag", "-f", "v2")):
+        subprocess.run(["git", *args], cwd=m.REPO_ROOT, capture_output=True, check=True)
+
+
+def test_the_score_refuses_practice_labels_changed_after_kappa(scored_repo):
+    """Critique 3, #RS4: kappa.json names the labels it was computed on, and scoring checks that name."""
+    (m.REPO_ROOT / "data" / "labels" / "labels.jsonl").write_text('{"changed": "after kappa"}\n')
+    _retag_v2(("add", "data/labels/labels.jsonl"), ("commit", "-qm", "labels changed"))
+    with pytest.raises(SystemExit, match=r"labels.jsonl as it is at `v2` \(labels_sha256 differs\)"):
+        m.final(now=scored_repo.now)
+
+
+def test_the_score_refuses_a_kappa_made_with_another_checker(scored_repo):
+    import json
+
+    (m.REPO_ROOT / "data" / "labels" / "kappa.json").write_text(json.dumps({"checker_sha256": "0" * 64}))
+    _retag_v2(("add", "data/labels/kappa.json"), ("commit", "-qm", "another checker"))
+    with pytest.raises(SystemExit, match=r"said_vs_did.py as it is at `v2` \(checker_sha256 differs\)"):
+        m.final(now=scored_repo.now)
+
+
+def test_the_score_refuses_a_missing_kappa(scored_repo):
+    _retag_v2(("rm", "-q", "data/labels/kappa.json"), ("commit", "-qm", "no kappa"))
+    with pytest.raises(SystemExit, match="kappa.json does not exist at `v2`"):
         m.final(now=scored_repo.now)

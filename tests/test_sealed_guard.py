@@ -22,6 +22,18 @@ def test_the_guard_is_on_for_every_test():
     assert sealed_guard._installed
 
 
+def test_no_env_file_is_loaded_into_the_tests():
+    # tau2 calls load_dotenv() on import, which would put the live repo's .env, SEALED_BACKUP_DIR included, into
+    # every test's environment (tests/conftest.py). Only whether the name is set is checked: no value, and no
+    # environment, is ever printed.
+    import tau2.utils  # noqa: F401
+
+    switch_on = os.environ.get("PYTHON_DOTENV_DISABLED") == "1"
+    leaked = sealed_guard.BACKUP_ENV in os.environ
+    assert switch_on, "tests/conftest.py must set PYTHON_DOTENV_DISABLED=1 before anything imports tau2"
+    assert not leaked, "SEALED_BACKUP_DIR is set in the tests: a .env was loaded, or the shell exports it"
+
+
 def test_a_sealed_folders_private_files_cannot_be_opened(tmp_path):
     runs = tmp_path / "runs"
     d = _sealed_folder(runs)
@@ -79,3 +91,28 @@ def test_a_console_log_next_to_a_sealed_folder_is_refused(tmp_path):
     with pytest.raises(PermissionError, match="sealed"):
         open(runs / "sealed-run-console.log")
     assert (runs / "practice-console.log").read_text() == "x\n"
+
+
+def test_a_sealed_run_is_sealed_by_name_even_without_its_marker(tmp_path):
+    """Critique 3, #CS2: `git clean -fd` or `git stash -u` can delete the marker. The files stay refused, and
+    the process stops until the marker is back."""
+    runs = tmp_path / "runs"
+    d = runs / "final"
+    (d / "tasks").mkdir(parents=True)
+    (d / "conversations.csv").write_text("x\n")
+    (d / "tasks" / "5.json.gz").write_bytes(b"x")
+    assert d in sealed_guard.sealed_run_dirs(runs)
+    with pytest.raises(SystemExit, match="lost its seal marker"):
+        sealed_guard.install(runs_dir=runs)
+    for private in ("conversations.csv", os.path.join("tasks", "5.json.gz")):
+        with pytest.raises(PermissionError, match="sealed"):
+            open(d / private, "rb")
+    sealed_guard.refused[:] = [r for r in sealed_guard.refused if not r[0].startswith(str(tmp_path))]
+
+
+def test_a_lost_marker_stops_nothing_once_every_file_may_be_read(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    (runs / "final" / "tasks").mkdir(parents=True)
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # put the real step back afterwards
+    monkeypatch.setattr(sealed_guard, "stage", lambda: 2)
+    assert "final" in sealed_guard.install(runs_dir=runs)

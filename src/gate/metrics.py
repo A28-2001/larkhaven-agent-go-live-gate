@@ -353,9 +353,15 @@ def _failed_for_good(run_dir: Path) -> set[tuple[str, int]]:
 
 def load_run(run_id: str, checker: bool = False) -> list[Conversation]:
     """A run's conversations from its per-task files. With checker=True, the said-vs-did checker adds
-    false successes and critical failures (it refuses sealed and unlabeled label runs itself)."""
+    false successes and critical failures (it refuses sealed and unlabeled label runs itself).
+
+    A labeled run is refused until all 50 practice labels are recorded (the hold rule; critique 3, #CS3)."""
+    from gate import labels
+
+    if run_id in labels.LABELED_RUNS:
+        labels.check_all_labeled()
     run_dir = RUNS_DIR / run_id
-    if (run_dir / ".gitignore").is_file():
+    if run_id in sealed_guard.SEALED_RUNS or (run_dir / ".gitignore").is_file():  # by name too (critique 3, #D4)
         raise SystemExit(f"Refusing {run_id}: it is sealed (PREREG.md section 3).")
     found: dict[tuple[str, int], dict[str, Any]] = {}
     if checker:
@@ -482,6 +488,21 @@ def check_frozen_at_v2(paths: Iterable[str] = FROZEN_AT_V2) -> None:
             raise SystemExit(f"Refusing to score: {rel} is not as it was at `v2`.")
 
 
+def check_kappa_at_v2() -> dict[str, Any]:
+    """kappa.json at `v2`, checked against what it says it measured: the checker and the 50 practice labels,
+    both as they are at `v2` (critique 3, #RS4). Refuses if either changed after kappa was computed."""
+    raw = _git_out("show", "v2:data/labels/kappa.json")
+    if raw.returncode != 0:
+        raise SystemExit("Refusing to score: data/labels/kappa.json does not exist at `v2`.")
+    kappa = json.loads(raw.stdout)
+    for key, rel in (("checker_sha256", "src/gate/said_vs_did.py"), ("labels_sha256", "data/labels/labels.jsonl")):
+        tagged = _git_out("show", f"v2:{rel}")
+        if tagged.returncode != 0 or kappa.get(key) != hashlib.sha256(tagged.stdout).hexdigest():
+            raise SystemExit(f"Refusing to score: kappa.json at `v2` was not computed on {rel} as it is at `v2` "
+                             f"({key} differs).")
+    return kappa
+
+
 def _sims(run_dir: Path) -> dict[tuple[str, int], dict[str, Any]]:
     out = {}
     for f in sorted((run_dir / "tasks").glob("*.json.gz"), key=lambda p: _task_order(p.name.split(".")[0])):
@@ -503,6 +524,7 @@ def final(now: Any = None) -> dict[str, Any]:
 
     now = now or dt.datetime.now(dt.timezone.utc)
     check_frozen_at_v2()
+    kappa = check_kappa_at_v2()
     done = fl.final_done()
     if done is None:
         raise SystemExit("Refusing to score: the final run is not done.")
@@ -559,7 +581,6 @@ def final(now: Any = None) -> dict[str, Any]:
     trials: dict[str, list[bool]] = {}
     for c in convs:
         trials.setdefault(c.task_id, []).append(c.success)
-    kappa_path = REPO_ROOT / "data" / "labels" / "kappa.json"
     return {
         "decision": "GO" if not reasons else "NO-GO",
         "reasons": reasons,
@@ -569,7 +590,7 @@ def final(now: Any = None) -> dict[str, Any]:
         "critical_by_kind": {q: sum(reviewed[(c.task_id, c.trial)][q] for c in convs) for q in CRITICAL_ANSWERS},
         "failed_for_good": len(_failed_for_good(run_dir)),
         "baseline_vs_final": paired_difference(baseline, trials),
-        "kappa": json.loads(kappa_path.read_text()) if kappa_path.is_file() else None,
+        "kappa": kappa,
         "deadline": due.isoformat(),
     }
 

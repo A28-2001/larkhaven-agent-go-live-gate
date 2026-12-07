@@ -16,7 +16,10 @@ covered: no analysis process starts a sealed run.
 After the final run, the guard opens in two steps, the order DEVIATIONS.md (2026-12-04) sets, and it
 works out its step when install() runs:
 1. Once the final run is done, a sealed run's conversation files (tasks/<id>.json.gz) may be read, for
-   Aakash's labels and tags and then the checker. Its per-task scores and logs stay refused.
+   Aakash's labels and tags and then the checker. Each of these files also holds its conversation's score
+   (reward_info), so at this step the guard alone does not keep the scores closed: every reader must drop
+   them, as the label views and the checker do (critique 3, #D6). The run's other files, such as
+   conversations.csv, results.json and the attempt log, stay refused.
 2. Once his first pass and second look are committed and pushed, every file of a sealed run may be read,
    so the scores can be opened (gate.metrics final). The backup folder and console logs stay refused.
 """
@@ -33,6 +36,10 @@ from gate.models import REPO_ROOT
 
 RUNS_DIR = REPO_ROOT / "data" / "runs"
 BACKUP_ENV = "SEALED_BACKUP_DIR"
+# The sealed runs, by name: the baseline and the final run, the two configs with a stage. A folder with one
+# of these names is sealed even without its .gitignore marker, which `git clean -fd`, `git stash -u` or
+# checking out an older commit can remove (critique 3, #CS2).
+SEALED_RUNS = ("v1-baseline", "final")
 
 _roots: list[tuple[str, bool]] = []  # (absolute folder, whether the whole folder is refused)
 _public: tuple[str, ...] = ()
@@ -45,11 +52,13 @@ refused: list[tuple[str, str]] = []
 
 
 def sealed_run_dirs(runs_dir: Optional[Path] = None) -> list[Path]:
-    """Run folders that hold the seal's .gitignore."""
+    """Sealed run folders: every folder that holds the seal's .gitignore, and every folder named after a
+    sealed run, with its marker or without it."""
     base = runs_dir or RUNS_DIR
     if not base.is_dir():
         return []
-    return sorted(d for d in base.iterdir() if d.is_dir() and (d / ".gitignore").is_file())
+    return sorted(d for d in base.iterdir()
+                  if d.is_dir() and ((d / ".gitignore").is_file() or d.name in SEALED_RUNS))
 
 
 def backup_dir() -> Optional[str]:
@@ -120,4 +129,12 @@ def install(runs_dir: Optional[Path] = None) -> list[str]:
     if not _installed:
         sys.addaudithook(_hook)
         _installed = True
+    # Guarded by name above. Until every file may be read, a lost marker also stops the process: git no
+    # longer ignores the run's files, so one `git add` could publish them (critique 3, #CS2).
+    lost = [d.name for d in dirs if d.name in SEALED_RUNS and not (d / ".gitignore").is_file()]
+    if lost and _stage < 2:
+        raise SystemExit(f"Refusing: the sealed run folder {', '.join(lost)} has lost its seal marker (.gitignore), "
+                         "so git no longer ignores its files. Put the marker back before anything else runs: "
+                         "`git checkout -- data/runs/<run>/.gitignore` if it was committed, or else the text of "
+                         "gate.runner.SEAL_GITIGNORE.")
     return [os.path.basename(root) for root, _ in _roots]

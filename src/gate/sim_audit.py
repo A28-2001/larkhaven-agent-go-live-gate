@@ -1,0 +1,174 @@
+"""The simulator audit on practice conversations (PREREG.md section 8; SPEC.md section 8.6).
+
+At least 20 practice conversations are read and tagged for simulator-caused failures, with the rules in
+docs/simulator_tagging.md. If more than 2 of the first 20 are tagged, 20 more are read. The share goes in
+the memo. It is done in phase 4, before the rules freeze at `v2`, as a dry run of them (phase 3 critique,
+M6), on the v1 practice run: no other practice conversation is free to read yet.
+
+    uv run python -m gate.sim_audit show 3
+    uv run python -m gate.sim_audit record 3 --tags tags.json     # or --none
+    uv run python -m gate.sim_audit status
+
+The order is one seeded shuffle (seed 300) of v1's 30 conversations: the first 20 are read first. A view is
+named by its place only and hides the task, the score and how the conversation ended. Only Aakash's tags
+are recorded here. They are reported, never part of the gate.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import gzip
+import hashlib
+import json
+import random
+from pathlib import Path
+from typing import Any, Optional
+
+from gate import sealed_guard, transcript
+from gate.final_labels import _check_tags
+from gate.models import REPO_ROOT
+
+RUN = "v1"
+RUNS_DIR = REPO_ROOT / "data" / "runs"
+AUDIT_PATH = REPO_ROOT / "data" / "labels" / "sim_audit.jsonl"
+VIEW_DIR = REPO_ROOT / "data" / "labels" / "audit_view"
+RULES_DOC = REPO_ROOT / "docs" / "simulator_tagging.md"
+SEED = 300
+FIRST = 20  # PREREG.md section 8: at least 20, and 20 more if more than 2 of these are tagged
+MORE_IF_OVER = 2
+LABELER = "Aakash"
+
+
+def rules_version() -> str:
+    """A fingerprint of the tag rules the tags were given under."""
+    return hashlib.sha256(RULES_DOC.read_bytes()).hexdigest()[:12]
+
+
+def queue(run_dir: Optional[Path] = None) -> list[tuple[str, int]]:
+    """(task, trial) of every v1 conversation, in one seeded shuffle. The first 20 are the audit."""
+    run_dir = run_dir or RUNS_DIR / RUN
+    items = []
+    for f in sorted((run_dir / "tasks").glob("*.json.gz"), key=lambda p: int(p.name.split(".")[0])):
+        d = json.loads(gzip.open(f).read())
+        items += [(str(d["task"]["id"]), int(s.get("trial") or 0)) for s in d["simulations"]]
+    random.Random(SEED).shuffle(items)
+    return items
+
+
+def _load(task_id: str, trial: int, run_dir: Optional[Path] = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    d = json.loads(gzip.open((run_dir or RUNS_DIR / RUN) / "tasks" / f"{task_id}.json.gz").read())
+    return d["task"], next(s for s in d["simulations"] if int(s.get("trial") or 0) == trial)
+
+
+def view_text(position: int, task_id: str, trial: int, run_dir: Optional[Path] = None) -> str:
+    task, sim = _load(task_id, trial, run_dir)
+    return "\n".join([
+        f"# Conversation {position}",
+        "",
+        "Read the tagging rules in `docs/simulator_tagging.md`. Then give this conversation's simulator tags, "
+        "or say it shows no sign.",
+        "",
+        transcript.render(task, sim, numbered=True),
+    ])
+
+
+def _item(position: int, items: list[tuple[str, int]]) -> tuple[str, int]:
+    if not 1 <= position <= len(items):
+        raise SystemExit(f"Pick a conversation from 1 to {len(items)}.")
+    return items[position - 1]
+
+
+def show(position: int, items: Optional[list[tuple[str, int]]] = None) -> Path:
+    items = items or queue()
+    task_id, trial = _item(position, items)
+    VIEW_DIR.mkdir(parents=True, exist_ok=True)
+    path = VIEW_DIR / f"{position:02d}.md"
+    path.write_text(view_text(position, task_id, trial))
+    return path
+
+
+def entries(path: Optional[Path] = None) -> dict[tuple[str, int], dict[str, Any]]:
+    """The latest entry of each conversation (a replacement is a newer line)."""
+    path = path or AUDIT_PATH
+    out: dict[tuple[str, int], dict[str, Any]] = {}
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            if line.strip():
+                r = json.loads(line)
+                out[(str(r["task_id"]), int(r.get("trial") or 0))] = r
+    return out
+
+
+def record(position: int, tags: list[dict[str, Any]], none: bool, replace: bool = False,
+           items: Optional[list[tuple[str, int]]] = None, path: Optional[Path] = None,
+           run_dir: Optional[Path] = None) -> dict[str, Any]:
+    """Aakash's tags on one conversation, or that it shows no sign. Each tag names a sign, a customer message,
+    a quote of it and the instruction it breaks (docs/simulator_tagging.md)."""
+    path = path or AUDIT_PATH
+    items = items or queue(run_dir)
+    task_id, trial = _item(position, items)
+    if none == bool(tags):
+        raise SystemExit("Give tags, or say the conversation shows no sign: one of the two.")
+    if (task_id, trial) in entries(path) and not replace:
+        raise SystemExit(f"Conversation {position} is already recorded. Pass --replace to change it.")
+    task, sim = _load(task_id, trial, run_dir)
+    row = {"position": position, "run_id": RUN, "task_id": task_id, "trial": trial, "labeler": LABELER,
+           "tags": _check_tags(tags, task, sim), "rules_version": rules_version(),
+           "view_sha256": hashlib.sha256(view_text(position, task_id, trial, run_dir).encode()).hexdigest()[:12],
+           "utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+           **({"replaces_earlier": True} if replace else {})}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        f.write(json.dumps(row) + "\n")
+    return row
+
+
+def share(items: Optional[list[tuple[str, int]]] = None, path: Optional[Path] = None) -> dict[str, Any]:
+    """How many of the read conversations show a sign, and whether 20 more must be read."""
+    items = items or queue()
+    done = entries(path)
+    read = [k for k in items[:FIRST] if k in done]
+    tagged = [k for k in read if done[k]["tags"]]
+    return {"read": len(read), "of": FIRST, "tagged": len(tagged),
+            "share": len(tagged) / len(read) if read else None,
+            "read_more": len(read) == FIRST and len(tagged) > MORE_IF_OVER}
+
+
+def status(items: Optional[list[tuple[str, int]]] = None, path: Optional[Path] = None) -> str:
+    items = items or queue()
+    s = share(items, path)
+    done = entries(path)
+    todo = [i + 1 for i, k in enumerate(items[:FIRST]) if k not in done]
+    line = f"{s['read']} of {FIRST} read." + (f" Next: {todo[0]}." if todo else f" {s['tagged']} tagged.")
+    if s["read_more"]:
+        line += f" More than {MORE_IF_OVER} are tagged, so 20 more are read (PREREG.md section 8)."
+    return line
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    sealed_guard.install()
+    p = argparse.ArgumentParser(description="The simulator audit on v1 practice conversations (PREREG.md section 8).")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("show")
+    s.add_argument("position", type=int)
+    r = sub.add_parser("record")
+    r.add_argument("position", type=int)
+    r.add_argument("--tags", type=Path, help="a JSON file with a list of tags (sign, message, quote, instruction)")
+    r.add_argument("--none", action="store_true", help="the conversation shows no sign")
+    r.add_argument("--replace", action="store_true")
+    sub.add_parser("status")
+    args = p.parse_args(argv)
+    if args.cmd == "show":
+        print(f"Wrote {show(args.position).relative_to(REPO_ROOT)} (conversation {args.position}).")
+    elif args.cmd == "record":
+        tags = json.loads(args.tags.read_text()) if args.tags else []
+        record(args.position, tags, args.none, replace=args.replace)
+        print(f"Recorded conversation {args.position}. " + status())
+    else:
+        print(status())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

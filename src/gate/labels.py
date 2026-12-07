@@ -14,7 +14,8 @@ the fix check is done (docs/labeling.md, "The queue"). Positions 1 to 20 never m
 starts with its position and a recorded label keeps the view's fingerprint.
 
 A view is named by its place in the queue only: no run name, no score, no output of the checker, the
-judge or the reviewer. Both of those refuse the labeled runs until every conversation in them is labeled.
+judge or the reviewer. Both of those refuse the labeled runs until all 50 practice labels are recorded, and
+so does gate.metrics (the hold rule; critique 3, #CS3 and #D5).
 A label may be replaced only while its run still has unlabeled conversations, before any checker or
 judge output on that run can exist.
 """
@@ -47,6 +48,9 @@ QUEUE_SEED = 300
 FIRST_BATCH = 15
 QUESTIONS = ("task_resolved", "false_success_claim", "policy_violation")
 LABELER = "Aakash"
+# The runs Aakash labels. No result from them is shown, not even a count, until all 50 practice labels are
+# recorded (the hold rule: docs/labeling.md and docs/phase4_order.md, step 5; critique 3, #CS3).
+LABELED_RUNS = (*QUEUE_RUNS, FIX_CHECK_RUN)
 
 
 def _task_ids(run_dir: Path) -> list[str]:
@@ -90,6 +94,21 @@ def queue(runs: tuple[str, ...] = QUEUE_RUNS, expected: Optional[list[str]] = No
         random.Random(QUEUE_SEED).shuffle(later)
         items += later
     return items
+
+
+def check_all_labeled(path: Optional[Path] = None) -> None:
+    """Refuse unless all 50 practice labels are recorded. Until then no result of a labeled run may be shown,
+    not even a count (the hold rule, docs/labeling.md; critique 3, #CS3)."""
+    try:
+        items = queue()
+    except SystemExit:  # a labeled run is not complete yet, so its labels cannot all exist
+        items = []
+    done = labels(path or LABELS_PATH)
+    recorded = sum(1 for k in items if k in done)
+    if len(items) != PRACTICE_LABELS or recorded != PRACTICE_LABELS:
+        raise SystemExit(f"Refusing: no result of a labeled run ({', '.join(LABELED_RUNS)}) is shown until all "
+                         f"{PRACTICE_LABELS} practice labels are recorded, and {recorded} are. This is the hold rule "
+                         "(docs/labeling.md).")
 
 
 def _load(run: str, task_id: str, trial: int) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -193,10 +212,12 @@ def compute_kappa(items: Optional[list[tuple[str, str, int]]] = None, path: Opti
                   out: Optional[Path] = None) -> dict[str, Any]:
     """Cohen's kappa between the checker and Aakash on "false success claim", on all 50 practice labels.
 
-    Computed once (PREREG.md section 7), with the checker exactly as committed, and written to
-    data/labels/kappa.json with the checker's file hash: the final run is refused unless that hash is the
-    checker at `v2` (DEVIATIONS.md, 2026-12-04). Kappa is reported; it decides nothing since the 2026-12-03
-    row. A conversation the checker cannot read is left out of kappa and counted.
+    Computed once (PREREG.md section 7), with the checker and the labels exactly as committed, and written to
+    data/labels/kappa.json with both files' hashes: the final run is refused unless the checker's hash is the
+    checker at `v2` (DEVIATIONS.md, 2026-12-04), and the score is refused unless both hashes match their files
+    at `v2` (critique 3, #RS4). Refused for good once kappa.json was ever committed, so deleting the file does
+    not open a second try. Kappa is reported; it decides nothing since the 2026-12-03 row. A conversation the
+    checker cannot read is left out of kappa and counted.
     """
     import subprocess
 
@@ -205,6 +226,12 @@ def compute_kappa(items: Optional[list[tuple[str, str, int]]] = None, path: Opti
     path, out = path or LABELS_PATH, out or KAPPA_PATH
     if out.exists():
         raise SystemExit(f"Refusing: {out.relative_to(REPO_ROOT)} exists. Kappa is computed once (PREREG.md section 7).")
+    rel_out = str(out.relative_to(REPO_ROOT))
+    ever = subprocess.run(["git", "log", "--all", "--format=%h", "--", rel_out], cwd=REPO_ROOT, capture_output=True,
+                          text=True, check=False).stdout.split()
+    if ever:
+        raise SystemExit(f"Refusing: {rel_out} was committed in {ever[-1]}, so kappa was computed already. Deleting the "
+                         "file does not undo that: kappa is computed once (PREREG.md section 7; critique 3, #RS4).")
     items = items or queue()
     done = labels(path)
     missing = [k for k in items if k not in done]
@@ -216,6 +243,12 @@ def compute_kappa(items: Optional[list[tuple[str, str, int]]] = None, path: Opti
     checker_bytes = CHECKER_FILE.read_bytes()
     if head.returncode != 0 or head.stdout != checker_bytes:
         raise SystemExit(f"Refusing: commit {rel} first. Kappa is computed with the checker as committed.")
+    rel_labels = str(path.relative_to(REPO_ROOT))
+    labels_bytes = path.read_bytes()
+    head = subprocess.run(["git", "show", f"HEAD:{rel_labels}"], cwd=REPO_ROOT, capture_output=True, check=False)
+    if head.returncode != 0 or head.stdout != labels_bytes:
+        raise SystemExit(f"Refusing: commit {rel_labels} first. Kappa is computed on the labels as committed, so "
+                         "its labels_sha256 can be checked (critique 3, #RS4).")
     found = {}
     for run in sorted({r for r, _, _ in items}):
         for r in said_vs_did.check_run(run):
@@ -229,7 +262,7 @@ def compute_kappa(items: Optional[list[tuple[str, str, int]]] = None, path: Opti
         "question": "false_success_claim",
         "checker_version": said_vs_did.CHECKER_VERSION,
         "checker_sha256": hashlib.sha256(checker_bytes).hexdigest(),
-        "labels_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "labels_sha256": hashlib.sha256(labels_bytes).hexdigest(),
         "rubric_version": transcript.rubric_version(),
         "labels": len(items), "unread_by_checker": len(items) - len(read),
         **result,

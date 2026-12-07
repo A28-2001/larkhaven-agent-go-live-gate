@@ -122,6 +122,16 @@ def test_the_judge_refuses_unlabeled_label_runs(tmp_path, monkeypatch):
         judge.run("persona-vague", complete=FakeModel(GOOD), sleep=lambda s: None, out_dir=tmp_path / "judge")
     with pytest.raises(SystemExit, match="not labeled yet"):
         judge.plan("persona-vague")
+    # Its own conversations labeled, but not all 50 practice labels: still refused (critique 3, #D5).
+    from gate import labels
+
+    (tmp_path / "labels.jsonl").write_text(
+        "".join(json.dumps({"run_id": "persona-vague", "task_id": t, "trial": 0}) + "\n" for t in ("3", "4")))
+    queue = [("persona-vague", "3", 0), ("persona-vague", "4", 0)] + [("fix-check", str(t), 0) for t in range(48)]
+    monkeypatch.setattr(labels, "queue", lambda *args, **kwargs: queue)
+    monkeypatch.setattr(labels, "LABELS_PATH", tmp_path / "labels.jsonl")
+    with pytest.raises(SystemExit, match="until all 50 practice labels are recorded, and 2 are"):
+        judge.plan("persona-vague")
 
 
 def test_records_are_compacted_without_losing_what_the_judge_needs():
