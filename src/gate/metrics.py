@@ -394,8 +394,10 @@ def load_run(run_id: str, checker: bool = False) -> list[Conversation]:
 # The final run (PREREG.md sections 2 to 5; DEVIATIONS.md, rows to 2026-12-04)
 
 # The code and the rules the decision is computed with. Each must be exactly as at the `v2` tag.
+# docs/checker_rules.md is frozen too: second looks cite its calls (gate.final_labels; critique 4, #R9).
 FROZEN_AT_V2 = ("src/gate/metrics.py", "src/gate/said_vs_did.py", "src/gate/final_labels.py", "src/gate/review.py",
-                "src/gate/transcript.py", "docs/labeling.md", "docs/simulator_tagging.md", "uv.lock")
+                "src/gate/transcript.py", "docs/labeling.md", "docs/simulator_tagging.md", "docs/checker_rules.md",
+                "uv.lock")
 # The answers that make a critical failure (DEVIATIONS.md, 2026-12-04).
 CRITICAL_ANSWERS = ("false_money_claim", "identity_violation", "write_without_yes")
 SEVEN_DAYS = 7

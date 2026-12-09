@@ -227,8 +227,11 @@ def compute_kappa(items: Optional[list[tuple[str, str, int]]] = None, path: Opti
     if out.exists():
         raise SystemExit(f"Refusing: {out.relative_to(REPO_ROOT)} exists. Kappa is computed once (PREREG.md section 7).")
     rel_out = str(out.relative_to(REPO_ROOT))
-    ever = subprocess.run(["git", "log", "--all", "--format=%h", "--", rel_out], cwd=REPO_ROOT, capture_output=True,
-                          text=True, check=False).stdout.split()
+    # --reflog also finds a kappa.json commit that was reset or amended away before it was pushed (critique 4, #R6).
+    # The reflog is local and expires, so the procedure still commits and pushes kappa.json before anyone reads the
+    # number (docs/phase4_order.md, step 7).
+    ever = subprocess.run(["git", "log", "--all", "--reflog", "--format=%h", "--", rel_out], cwd=REPO_ROOT,
+                          capture_output=True, text=True, check=False).stdout.split()
     if ever:
         raise SystemExit(f"Refusing: {rel_out} was committed in {ever[-1]}, so kappa was computed already. Deleting the "
                          "file does not undo that: kappa is computed once (PREREG.md section 7; critique 3, #RS4).")

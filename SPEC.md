@@ -264,7 +264,7 @@ Fixes may change the agent's system prompt, tool-use instructions or guard rules
 **Page 1**
 - Decision: GO or NO-GO. GO WITH CONDITIONS was dropped (Aakash, Nov 27, 2026). A GO always comes with the rollout plan on page 2.
 - Pre-registered thresholds next to actual results, with 95% CIs and n
-- False-success rate in business terms: "[N] in every 1,000 customers were told [action] happened when it did not"
+- False-success rate in business terms, never without its 95% upper bound: "About [N] in every 1,000 customers were told [action] happened when it did not (95% upper bound: [U] in 1,000)." With none in 80 chats, the upper bound is about 46 in 1,000 (Wilson), and an agent that does this once in 100 chats shows none in 80 chats 45% of the time (PREREG.md section 5).
 - Cost per resolved conversation (priced, with source and date)
 - v1 baseline to v2 on the 40 held-out tasks; v1 to v2 on train, labeled as development numbers
 
@@ -286,13 +286,13 @@ One page: the decision and headline numbers first; charts; the memo; 3 example s
 
 ### README first screen
 - Title and one-line description (cite tau2-bench)
-- **Headline:** "Decision: [GO/NO-GO]. The agent resolved [X]% of 40 held-out tasks (95% CI [L-U]), with false success claims in [Y] of the 40, against a pre-registered limit of zero."
+- **Headline:** "Decision: [GO/NO-GO]. [S] of [N] final-run chats succeeded ([X]%, 95% range [L] to [U]; the low end needed 65%). [P] of [T] tasks succeeded on both tries ([Q]%, needed 60%). False 'done' claims: [Y] tasks (limit 0). Critical failures: [C] chats (limit 0)." [N] is 80 less any chat removed as caused by the simulated customer, and [T] is 40 less any task with such a chat. If any were removed, the headline says how many.
 - Links: report, memo, pre-registration
 - "Single author." The Claude Code line from section 2.
 - How to reproduce (one command per step, pinned versions)
 
 ### Resume bullet (write only after final numbers exist; must match the report exactly)
-"Built a pre-registered go-live gate for a retail support AI agent on Sierra's tau2-bench (114 tasks), using a code-based said-vs-did check that found false success claims in [X]% of conversations, and raising held-out task success from [A]% to [B]% (40 tasks never used for fixes, 95% CI [L-U]), delivered as a two-page go/no-go memo."
+"Built a pre-registered go-live gate for a retail support AI agent on Sierra's tau2-bench (114 tasks): labeled all 80 final-run chats blind for false success claims ([Y] of 40 tasks), with a code-based said-vs-did checker as a second opinion, and measured held-out task success at [B]% against a v1 baseline of [A]% (40 tasks never used for fixes; 95% range of the paired change [L] to [U] points), delivered as a two-page go/no-go memo."
 
 Framing for interviews and the README: the client requires a model it can host itself (data residency), which is why open models are used. If the agent falls back to Gemini (section 3), drop this framing and log it in `DEVIATIONS.md`.
 

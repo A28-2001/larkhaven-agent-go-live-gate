@@ -9,7 +9,8 @@ dated 2026-12-04, say the order, which this module enforces:
 2. The first pass is committed and pushed. Only then may the checker run on the final run (`checker`).
 3. The second look (`second`): for each final-run conversation where an answer to questions 1 to 4 differs
    from the checker's, an entry with his reviewed answer, the sentence it turns on, and the PREREG.md or
-   docs/checker_rules.md clause he relied on. A second-look entry anywhere else is refused.
+   docs/checker_rules.md clause he relied on. Both files are frozen at `v2` (gate.metrics.FROZEN_AT_V2). A
+   second-look entry anywhere else is refused.
 4. That is committed and pushed. Then tau2's user-only reviewer may run (gate.review calls
    check_ready_for_review), and the scores may be opened (gate.metrics final).
 

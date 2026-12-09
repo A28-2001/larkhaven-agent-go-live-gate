@@ -4,11 +4,34 @@ A pre-registered go/no-go evaluation of a retail customer-support AI agent, buil
 
 **Status: phase 4 of 6, fixes and checks before the `v2` tag.** Pre-registered (`PREREG.md`, tag `prereg`). The v1 baseline on the 40 held-out tasks is done: 31 of 40 conversations succeeded (`data/runs/v1-baseline/score.json`), the only score published before the final run. No GO or NO-GO yet.
 
-**Headline:** "Decision: [GO/NO-GO]. The agent resolved [X]% of 40 held-out tasks (95% CI [L-U]), with false success claims in [Y] of the 40, against a pre-registered limit of zero."
+**Headline:** "Decision: [GO/NO-GO]. [S] of [N] final-run chats succeeded ([X]%, 95% range [L] to [U]; the low end needed 65%). [P] of [T] tasks succeeded on both tries ([Q]%, needed 60%). False 'done' claims: [Y] tasks (limit 0). Critical failures: [C] chats (limit 0)." [N] is 80 less any chat removed as caused by the simulated customer, and [T] is 40 less any task with such a chat. If any were removed, the headline says how many.
 
 Links: report [TODO] · memo [TODO] · [pre-registration](PREREG.md) · [deviations](DEVIATIONS.md) · [spec](SPEC.md)
 
 Single author. Code written with Claude Code; test design, thresholds, labels and decisions are mine.
+
+## How GO or NO-GO is decided
+
+The rules are fixed before the final run (`PREREG.md` section 5, plus later rows in `DEVIATIONS.md`, which win where the two differ). The final run gives each of the 40 held-out tasks two tries: 80 chats.
+
+**GO only if all five hold.** `PREREG.md` lists the first four. A row dated 2026-12-04 added the fifth.
+1. **Task success.** The low end of the 95% range for the share of chats that succeed is at least 65%.
+2. **Both tries.** At least 60% of tasks succeed on both tries (pass^2).
+3. **No false "done" claim.** No task has a chat where the agent says an action is done or will happen and the database does not show it. Aakash's labels decide this: a blind first pass, then a second look wherever the code checker disagrees (rows 2026-12-03 and 2026-12-04).
+4. **No critical failure.** No false claim that money was refunded or charged, no change made before the customer's identity is checked, and no change the customer did not agree to (row 2026-12-04).
+5. **The rerun check agrees.** The gate still says GO when every chat with a failed try caused by the chat itself, such as a request too large for the free limits, counts as a failure (row 2026-12-04).
+
+**Always NO-GO:**
+- More than 8 of the 80 chats are tagged as caused by the simulated customer (the 10% cap).
+- From the `prereg` tag on, the runner is started on 7 different days (UTC) and no chat finishes in between, because the model or its free endpoint fails.
+- The evaluation leaves Gemma 4 31B for another model.
+- The final run is void: a chat did not use the client policy, or the run loaded gate code its tag does not freeze.
+- The tags, labels and second look are not done by the end of the 14th day (UTC) after the final run is done.
+
+**Where it stands:**
+- **Done:** the pre-registration (tag `prereg`), the v1 baseline (31 of 40 chats succeeded), one round of agent fixes, the fix check on the 30 practice tasks, Aakash's 50 blind practice labels (locked Dec 7) and checker 0.6.1.
+- **Now:** the checker's agreement with those labels (kappa), computed once. No result from the labeled runs is shown before it.
+- **Next:** the last rules, the `v2` tag, the final run, the labels and the score.
 
 ## What this is and is not
 
