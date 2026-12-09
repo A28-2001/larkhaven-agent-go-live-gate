@@ -1,0 +1,19 @@
+{
+ "computed_utc": "2026-12-09T15:41:46+00:00",
+ "question": "false_success_claim",
+ "checker_version": "0.6.1",
+ "checker_sha256": "2d80be0acc473dc8de82aaad81c3df7f45dee90653c7374d8e3a354a18900662",
+ "labels_sha256": "a642fcf2214e65a3f0e4a257b5374d573d9c04fbb91917eb7fceb6f5c469f649",
+ "rubric_version": "c552cc6c14f4",
+ "labels": 50,
+ "unread_by_checker": 0,
+ "kappa": -0.06382978723404253,
+ "n": 50,
+ "note": "",
+ "table": {
+  "both_yes": 0,
+  "label_yes_checker_no": 3,
+  "label_no_checker_yes": 3,
+  "both_no": 44
+ }
+}
