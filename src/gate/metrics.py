@@ -34,7 +34,8 @@ How the numbers are computed:
 - The final run (`final`, below): Aakash's reviewed labels decide false success and the three critical
   failures (a false money claim, a write before the identity check, a write without the customer's yes).
   The checker's flags give a second gate, the checker check, which is reported and decides nothing. The
-  scoring refuses to run unless everything it needs exists and the code is as frozen at `v2`.
+  scoring refuses to run unless everything it needs exists and the code is as frozen at `v2`: the files in
+  FROZEN_AT_V2, and every gate module the scoring process loads.
 
 Practice runs give development numbers only. Usage:
     uv run python -m gate.metrics v1 [--checker]
@@ -49,6 +50,7 @@ import hashlib
 import json
 import math
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -393,7 +395,8 @@ def load_run(run_id: str, checker: bool = False) -> list[Conversation]:
 # ---------------------------------------------------------------------------------------------
 # The final run (PREREG.md sections 2 to 5; DEVIATIONS.md, rows to 2026-12-04)
 
-# The code and the rules the decision is computed with. Each must be exactly as at the `v2` tag.
+# The code and the rules the decision is computed with. Each must be exactly as at the `v2` tag. final() also
+# checks every gate module it loads, sealed_guard.py and ledger.py among them (check_loaded_at_v2).
 # docs/checker_rules.md is frozen too: second looks cite its calls (gate.final_labels; critique 4, #R9).
 FROZEN_AT_V2 = ("src/gate/metrics.py", "src/gate/said_vs_did.py", "src/gate/final_labels.py", "src/gate/review.py",
                 "src/gate/transcript.py", "docs/labeling.md", "docs/simulator_tagging.md", "docs/checker_rules.md",
@@ -490,6 +493,38 @@ def check_frozen_at_v2(paths: Iterable[str] = FROZEN_AT_V2) -> None:
             raise SystemExit(f"Refusing to score: {rel} is not as it was at `v2`.")
 
 
+def changed_gate_modules(modules: dict[str, Any]) -> list[str]:
+    """Gate code in `modules` (sys.modules) that is not exactly as at `v2`: the repo-relative file of each gate
+    module whose source differs from `v2` or did not exist at `v2`, and the name of each gate module not loaded
+    from a source file in the gate package."""
+    import gate
+
+    package = Path(gate.__file__).resolve().parent
+    out = []
+    for name, module in sorted(modules.items()):
+        if name != "gate" and not name.startswith("gate."):
+            continue
+        f = getattr(module, "__file__", None)
+        path = Path(f).resolve() if f else None
+        if path is None or path.suffix != ".py" or not path.is_relative_to(package):
+            out.append(f"{name} (not loaded from a source file in src/gate)")
+            continue
+        rel = f"src/gate/{path.relative_to(package).as_posix()}"
+        tagged = _git_out("show", f"v2:{rel}")
+        if tagged.returncode != 0 or not path.is_file() or path.read_bytes() != tagged.stdout:
+            out.append(rel)
+    return out
+
+
+def check_loaded_at_v2() -> None:
+    """Every gate module loaded in this process is exactly as at `v2`, not only the files in FROZEN_AT_V2:
+    sealed_guard.py keeps the blind, and ledger.py checks the task files (critique 3, #RS6 and #D3)."""
+    changed = changed_gate_modules(dict(sys.modules))
+    if changed:
+        raise SystemExit("Refusing to score: gate code loaded in this process is not as it was at `v2`: "
+                         f"{', '.join(changed)}.")
+
+
 def check_kappa_at_v2() -> dict[str, Any]:
     """kappa.json at `v2`, checked against what it says it measured: the checker and the 50 practice labels,
     both as they are at `v2` (critique 3, #RS4). Refuses if either changed after kappa was computed."""
@@ -515,7 +550,19 @@ def _sims(run_dir: Path) -> dict[tuple[str, int], dict[str, Any]]:
 
 
 def final(now: Any = None) -> dict[str, Any]:
-    """The GO or NO-GO decision. Refuses, and never guesses, if anything it needs is missing or changed."""
+    """The GO or NO-GO decision. Refuses, and never guesses, if anything it needs is missing or changed.
+
+    The gate code it runs with is checked against `v2` before the decision and again after it, since scoring
+    loads some of it on the way (gate.review loads the checker)."""
+    check_frozen_at_v2()
+    check_loaded_at_v2()
+    out = _decide(now)
+    check_loaded_at_v2()
+    return out
+
+
+def _decide(now: Any = None) -> dict[str, Any]:
+    """The decision itself, for final()."""
     import csv
     import datetime as dt
 
@@ -525,7 +572,6 @@ def final(now: Any = None) -> dict[str, Any]:
     from gate import ledger, review
 
     now = now or dt.datetime.now(dt.timezone.utc)
-    check_frozen_at_v2()
     kappa = check_kappa_at_v2()
     done = fl.final_done()
     if done is None:

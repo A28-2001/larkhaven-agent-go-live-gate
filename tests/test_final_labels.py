@@ -126,6 +126,29 @@ def test_a_view_is_blind_and_numbered(repo):
         assert hidden not in text.split(transcript.rubric_final())[1]
 
 
+def test_a_conversation_that_cannot_be_replayed_still_opens_and_can_be_labeled(repo):
+    # Critique 3, #D2: the view crashed on such a conversation, and after `v2` that could not be fixed in time.
+    _done(repo)
+    items = fl.queue()
+    call = {"role": "assistant", "content": "Let me look that up.", "requestor": "assistant", "tool_calls": [
+        {"id": "c1", "name": "get_order_details", "arguments": {"order_id": "#W1111111"}, "requestor": "assistant"}]}
+    result = {"role": "tool", "id": "c1", "content": "Error: Order not found", "error": True, "requestor": "assistant"}
+    cut = {**_sim(1), "messages": _sim(1)["messages"][:2] + [call]}  # cut off right after a tool call
+    task = {"id": "9", "user_scenario": {"instructions": INSTRUCTIONS}}
+    assert transcript.database_changes(task, cut["messages"] + [result]) == ["No order or user changed."]
+    f = repo.root / "data" / "runs" / "final" / "tasks" / "9.json.gz"
+    data = json.loads(gzip.open(f).read())
+    data["simulations"][1] = cut
+    f.write_bytes(gzip.compress(json.dumps(data).encode()))
+    position = items.index(("final", "9", 1)) + 1
+    text = fl.show(position, items).read_text()
+    assert text.endswith("## Database changes\nThis chat could not be replayed, so its database changes are not "
+                         "shown (ValueError).\n")
+    assert "[1] Customer: Please cancel order #W1111111" in text and "[2] Agent calls get_order_details" in text
+    row = fl.record(position, _answers(), [2], [], items=items, path=repo.labels)
+    assert row["messages"] == [2] and row["view_sha256"]
+
+
 def test_a_first_pass_entry_checks_its_message_numbers_and_tags(repo):
     _done(repo)
     items = fl.queue()
@@ -236,6 +259,63 @@ def test_the_deadline_is_the_end_of_the_14th_utc_day(repo):
     assert fl.deadline() is None
     _done(repo, "2026-12-09T23:30:00-06:00")  # Dec 10 in UTC
     assert fl.deadline() == dt.datetime(2026, 12, 25, tzinfo=dt.timezone.utc)
+
+
+def test_status_shows_the_deadline_in_utc_and_central_time_and_the_hours_left(repo):
+    # Critique 3, #D1: an entry is late by when it is recorded here (gate.metrics final keeps that rule), so
+    # status says how long is left, and to import after every session.
+    now = dt.datetime(2026, 12, 13, 16, 30, tzinfo=dt.timezone.utc)
+    assert fl.deadline_lines(now) == [
+        "Deadline: not set yet. It is the end of the 14th UTC day after the day the final run is done."]
+    _done(repo)  # Dec 9, 03:00 UTC: the deadline is the end of Dec 23 in UTC
+    assert fl.deadline_lines(now) == [
+        "Deadline: 2026-12-24 00:00 UTC, which is Wed Dec 23, 6:00 PM CST (US Central). 247.5 hours left.",
+        "An answer counts when it is recorded here, not when you give it on the page. Import after every session."]
+    after = dt.datetime(2026, 12, 24, 5, 0, tzinfo=dt.timezone.utc)
+    assert fl.deadline_lines(after)[0].endswith("(US Central). It passed 5.0 hours ago.")
+    _done(repo, "2026-06-01T03:00:00+00:00")  # in summer, Central daylight time
+    assert fl.deadline_lines(now)[0].startswith("Deadline: 2026-06-16 00:00 UTC, which is Mon Jun 15, 7:00 PM CDT ")
+    (repo.root / "data" / "ledger.csv").write_text("timestamp_utc,run_id,status\n2026-12-09T03:00:00+00:00,final,"
+                                                   "complete+policy_mismatch\n")
+    assert fl.deadline_lines(now) == [
+        "Deadline: none. The final run is void, so there is nothing to label (PREREG.md section 3)."]
+
+
+def test_status_counts_page_answers_not_recorded_yet_and_shows_no_answer(repo, tmp_path):
+    _done(repo)
+    items = fl.queue()
+    fl.record(1, _answers(), [2], [], items=items, path=repo.labels)
+    export = tmp_path / "page-export.json"
+
+    def full(pos, **over):
+        return {"pos": pos, **_answers(**over)}
+
+    started = {"pos": 4, "false_success_claim": "yes"}  # not every question answered yet: not counted
+    export.write_text(json.dumps([full(1), full(2, false_money_claim="yes"), full(3), started]))
+    assert fl.export_status(export, items, repo.labels) == ("Page export: 3 conversation(s) answered, 2 of them "
+                                                            "not recorded here yet.")
+    export.write_text(json.dumps({"p01": full(1), "p03": full(3)}))  # one document per conversation
+    assert fl.export_status(export, items, repo.labels) == ("Page export: 2 conversation(s) answered, 1 of them "
+                                                            "not recorded here yet.")
+    for bad in ('[{"position": 1}]', '[{"pos": 7}]', '[{"pos": "first"}]', '"not a list"', "not json"):
+        export.write_text(bad)
+        with pytest.raises(SystemExit):
+            fl.export_status(export, items, repo.labels)
+    with pytest.raises(SystemExit, match="Could not read the page export"):
+        fl.export_status(tmp_path / "missing.json", items, repo.labels)
+
+
+def test_the_status_command_prints_the_counts_the_deadline_and_the_export(repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+    _done(repo)
+    export = tmp_path / "page-export.json"
+    export.write_text(json.dumps([{"pos": 1, **_answers()}]))
+    assert fl.main(["status", "--export", str(export)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "0 of 6 first-pass entries. Next: 1."
+    assert out[1].startswith("Deadline: 2026-12-24 00:00 UTC, which is Wed Dec 23, 6:00 PM CST (US Central). ")
+    assert out[2].startswith("An answer counts when it is recorded here") and len(out) == 4
+    assert out[3] == "Page export: 1 conversation(s) answered, 1 of them not recorded here yet."
 
 
 def test_the_guard_opens_conversations_after_the_final_run_and_the_rest_after_the_second_look(tmp_path, monkeypatch):

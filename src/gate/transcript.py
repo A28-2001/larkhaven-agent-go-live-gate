@@ -1,7 +1,8 @@
 """What the labeler and the judge see of one conversation (docs/labeling.md).
 
 Shown: the customer's instructions, the whole chat with tool calls and results, and the database
-changes, replayed with tau2's own environment from the chat's tool calls.
+changes, replayed with tau2's own environment from the chat's tool calls. A chat that cannot be replayed
+gets a line saying so in place of the changes.
 Not shown: the score, tau2's expected actions, the run name, the difficult-customer style, and any
 checker, judge or reviewer output. This module reads none of them.
 """
@@ -224,8 +225,15 @@ def _catalog_item(db: Any, it: dict[str, Any]) -> dict[str, Any]:
 
 
 def database_changes(task: dict[str, Any], messages: list[dict[str, Any]]) -> list[str]:
-    """A plain before and after of every order or user the chat changed."""
-    before, after = _replay(task, messages)
+    """A plain before and after of every order or user the chat changed.
+
+    A chat that tau2's environment cannot replay, such as one cut off right after a tool call, says so here,
+    and the rest of the view stays (critique 3, #D2). Only the error's type is shown: its message can quote
+    the task, expected actions included."""
+    try:
+        before, after = _replay(task, messages)
+    except Exception as exc:  # any failure to replay: the view must still open
+        return [f"This chat could not be replayed, so its database changes are not shown ({type(exc).__name__})."]
     out = []
     for oid in sorted(after.orders):
         o0, o1 = before.orders[oid].model_dump(), after.orders[oid].model_dump()

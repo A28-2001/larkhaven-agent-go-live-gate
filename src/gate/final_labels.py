@@ -20,7 +20,7 @@ dated 2026-12-04, say the order, which this module enforces:
     uv run python -m gate.final_labels checker
     uv run python -m gate.final_labels second 7 --question false_money_claim --answer yes \\
         --sentence "..." --clause "PREREG.md section 4, money after an exchange"
-    uv run python -m gate.final_labels status
+    uv run python -m gate.final_labels status [--export page-export.json]
 
 A view is named by its place in the pass only. It shows the customer's instructions, the chat with numbered
 messages and the database changes. It hides the run, the score, how the conversation ended, timestamps,
@@ -57,6 +57,7 @@ SIGNS = ("contradicts", "gives_up", "gives_away")
 SEED = 300
 LABELER = "Aakash"
 DEADLINE_DAYS = 14
+CENTRAL = "America/Chicago"  # US Central time, for the deadline in `status`
 DONE_STATUSES = ("complete", "closed")
 VOID_MARKS = ("policy_mismatch", "unfrozen_code")
 
@@ -471,6 +472,58 @@ def status(items: Optional[list[tuple[str, str, int]]] = None, path: Optional[Pa
     return " ".join(parts)
 
 
+def _central(when: dt.datetime) -> str:
+    """A time in US Central time, like "Wed Dec 23, 6:00 PM CST"."""
+    from zoneinfo import ZoneInfo
+
+    local = when.astimezone(ZoneInfo(CENTRAL))
+    return f"{local:%a %b} {local.day}, {local.hour % 12 or 12}:{local:%M %p %Z}"
+
+
+def deadline_lines(now: Optional[dt.datetime] = None, ledger_path: Optional[Path] = None) -> list[str]:
+    """The deadline in UTC and US Central time, and the hours left. An entry is late by when it is recorded
+    here, its utc (gate.metrics final), not by when the answer was given on a page (critique 3, #D1)."""
+    row = final_done(ledger_path)
+    if row is not None and any(m in row["status"] for m in VOID_MARKS):
+        return ["Deadline: none. The final run is void, so there is nothing to label (PREREG.md section 3)."]
+    due = deadline(ledger_path)
+    if due is None:
+        return ["Deadline: not set yet. It is the end of the 14th UTC day after the day the final run is done."]
+    hours = (due - (now or dt.datetime.now(dt.timezone.utc))).total_seconds() / 3600
+    left = f"{hours:,.1f} hours left." if hours > 0 else f"It passed {-hours:,.1f} hours ago."
+    return [f"Deadline: {due:%Y-%m-%d %H:%M} UTC, which is {_central(due)} (US Central). {left}",
+            "An answer counts when it is recorded here, not when you give it on the page. "
+            "Import after every session."]
+
+
+def export_status(export: Path, items: Optional[list[tuple[str, str, int]]] = None,
+                  path: Optional[Path] = None) -> str:
+    """Counts only: how many conversations a page export answers in full (all four questions yes or no), and
+    how many of those have no first-pass entry here yet. The export is a JSON list of records, or an object
+    holding them, each with "pos", the conversation's place in the pass."""
+    items = items or queue()
+    try:
+        data = json.loads(Path(export).read_text())
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Could not read the page export ({type(exc).__name__}).") from None
+    records = list(data.values()) if isinstance(data, dict) else data
+    if not isinstance(records, list) or not all(isinstance(r, dict) and "pos" in r for r in records):
+        raise SystemExit('A page export is a JSON list of records, each with "pos", its place in the pass.')
+    answered = set()
+    for r in records:
+        try:
+            n = int(r["pos"])
+        except (TypeError, ValueError):
+            raise SystemExit(f'A record\'s "pos" must be a place from 1 to {len(items)}.') from None
+        if not 1 <= n <= len(items):
+            raise SystemExit(f'A record\'s "pos" must be a place from 1 to {len(items)}, not {n}.')
+        if all(str(r.get(q, "")).strip().lower() in ("yes", "no") for q in QUESTIONS):
+            answered.add(n)
+    done = first_pass(path)
+    missing = sum(items[n - 1] not in done for n in answered)
+    return f"Page export: {len(answered)} conversation(s) answered, {missing} of them not recorded here yet."
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     sealed_guard.install()
     p = argparse.ArgumentParser(description="Aakash's tags and labels on the sealed conversations, after the final run.")
@@ -493,7 +546,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     sl.add_argument("--answer", required=True)
     sl.add_argument("--sentence", required=True)
     sl.add_argument("--clause", required=True)
-    sub.add_parser("status")
+    st = sub.add_parser("status")
+    st.add_argument("--export", type=Path, help="a page export (JSON): count its answers not recorded here yet")
     args = p.parse_args(argv)
     if args.cmd == "show":
         path = show(args.position)
@@ -512,6 +566,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Recorded the second look on conversation {args.position}. " + status())
     else:
         print(status())
+        print("\n".join(deadline_lines()))
+        if args.export:
+            print(export_status(args.export))
     return 0
 
 

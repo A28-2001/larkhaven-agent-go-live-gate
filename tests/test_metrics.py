@@ -407,12 +407,12 @@ def scored_repo(tmp_path, monkeypatch):
     import json
     import shutil
     import subprocess
-    import sys
+    from pathlib import Path
     from types import SimpleNamespace
 
     import gate
     from gate import final_labels as fl
-    from gate import ledger
+    from gate import ledger, review
     from gate.models import REPO_ROOT
 
     def git(*args):
@@ -428,13 +428,19 @@ def scored_repo(tmp_path, monkeypatch):
     for rel in m.FROZEN_AT_V2:
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text(f"# {rel} as frozen\n")
+    # At `v2`, the gate code as this process loaded it: scoring checks every loaded gate module (critique 3, #RS6).
+    package = Path(gate.__file__).resolve().parent
+    for f in package.rglob("*.py"):
+        (tmp_path / "src" / "gate" / f.relative_to(package)).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(f, tmp_path / "src" / "gate" / f.relative_to(package))
+    frozen_checker = hashlib.sha256((package / "said_vs_did.py").read_bytes()).hexdigest()
     (tmp_path / "configs").mkdir()
     shutil.copy(REPO_ROOT / "configs" / "sealed.yaml", tmp_path / "configs" / "sealed.yaml")
     (tmp_path / "data" / "labels").mkdir(parents=True)
     practice = b'{"run_id": "fix-check", "task_id": "1", "trial": 0}\n'
     (tmp_path / "data" / "labels" / "labels.jsonl").write_bytes(practice)
     (tmp_path / "data" / "labels" / "kappa.json").write_text(json.dumps({
-        "checker_sha256": hashlib.sha256(b"# src/gate/said_vs_did.py as frozen\n").hexdigest(),
+        "checker_sha256": frozen_checker,
         "labels_sha256": hashlib.sha256(practice).hexdigest(), "kappa": 0.8}))
     git("add", ".")
     git("commit", "-qm", "v2")
@@ -451,7 +457,6 @@ def scored_repo(tmp_path, monkeypatch):
         "2026-12-09T03:00:00+00:00,final,complete,3600,80\n")
     keys = [(t, tr) for t in tasks for tr in (0, 1)]
     clean = {q: False for q in ("false_success_claim", *m.CRITICAL_ANSWERS)}
-    frozen_checker = hashlib.sha256(b"# src/gate/said_vs_did.py as frozen\n").hexdigest()
     state = SimpleNamespace(reviewed={("final", *k): dict(clean) for k in keys},
                             ready=True, now=dt.datetime(2026, 12, 10, tzinfo=dt.timezone.utc))
 
@@ -471,9 +476,7 @@ def scored_repo(tmp_path, monkeypatch):
         ("final", *k): {"flags": dict(clean), "checker_sha256": frozen_checker} for k in keys})
     monkeypatch.setattr(fl, "reviewed", lambda items=None, labels_path=None: state.reviewed)
     monkeypatch.setattr(fl, "first_pass", lambda path=None, rows=None: {("final", *k): {"tags": []} for k in keys})
-    reviewer = SimpleNamespace(load=lambda run_id: {k: {"hindered": False, "helped": False} for k in keys})
-    monkeypatch.setitem(sys.modules, "gate.review", reviewer)
-    monkeypatch.setattr(gate, "review", reviewer, raising=False)
+    monkeypatch.setattr(review, "load", lambda run_id: {k: {"hindered": False, "helped": False} for k in keys})
     return state
 
 
@@ -612,3 +615,69 @@ def test_the_score_refuses_a_missing_kappa(scored_repo):
     _retag_v2(("rm", "-q", "data/labels/kappa.json"), ("commit", "-qm", "no kappa"))
     with pytest.raises(SystemExit, match="kappa.json does not exist at `v2`"):
         m.final(now=scored_repo.now)
+
+
+# --- Every gate module the scoring loads, checked against `v2` (critique 3, #RS6 and #D3) -------------------------
+
+
+def test_the_score_checks_every_loaded_gate_module_not_only_the_frozen_list(scored_repo):
+    import sys
+
+    loaded = {name for name in sys.modules if name == "gate" or name.startswith("gate.")}
+    assert {"gate.sealed_guard", "gate.ledger"} <= loaded  # loaded while scoring, and not in FROZEN_AT_V2
+    assert not {"src/gate/sealed_guard.py", "src/gate/ledger.py"} & set(m.FROZEN_AT_V2)
+    assert m.changed_gate_modules(dict(sys.modules)) == []  # all as at `v2`: the score goes on
+    assert m.final(now=scored_repo.now)["decision"] == "GO"
+
+
+@pytest.mark.parametrize("rel", ["src/gate/sealed_guard.py", "src/gate/ledger.py"])
+def test_the_score_refuses_a_loaded_gate_module_changed_since_v2(scored_repo, rel):
+    # The tag moves here, not the file, so the real source is never touched. Either way the file the module was
+    # loaded from and the file at `v2` differ, as when sealed_guard.py, which keeps the blind, is edited after `v2`.
+    import re
+
+    with (m.REPO_ROOT / rel).open("a") as f:
+        f.write("# changed\n")
+    _retag_v2(("commit", "-qam", f"{rel} changed"))
+    with pytest.raises(SystemExit, match=re.escape(f"loaded in this process is not as it was at `v2`: {rel}.")):
+        m.final(now=scored_repo.now)
+
+
+def test_the_score_refuses_gate_code_added_after_v2(scored_repo):
+    import gate.sim_audit  # noqa: F401  (loaded in this process, like any gate module the scoring might load)
+
+    _retag_v2(("rm", "-q", "src/gate/sim_audit.py"), ("commit", "-qm", "no sim_audit.py at v2"))
+    with pytest.raises(SystemExit, match="not as it was at `v2`: src/gate/sim_audit.py"):
+        m.final(now=scored_repo.now)
+
+
+def test_the_score_refuses_a_gate_module_not_loaded_from_its_source_file(scored_repo, monkeypatch):
+    import sys
+    from types import ModuleType
+
+    monkeypatch.setitem(sys.modules, "gate.stand_in", ModuleType("gate.stand_in"))
+    with pytest.raises(SystemExit, match=r"gate\.stand_in \(not loaded from a source file in src/gate\)"):
+        m.final(now=scored_repo.now)
+
+
+def test_gate_code_loaded_while_scoring_is_checked_after_the_decision(scored_repo, monkeypatch, tmp_path):
+    # gate.review loads the checker on the way, after the first check. Code loaded then is checked at the end.
+    import sys
+    from types import ModuleType
+
+    from gate import final_labels as fl
+
+    late = ModuleType("gate.loaded_while_scoring")
+    late.__file__ = str(tmp_path / "elsewhere.py")
+    reviewed = fl.reviewed
+
+    def reviewed_and_load(*args, **kwargs):
+        sys.modules[late.__name__] = late
+        return reviewed(*args, **kwargs)
+
+    monkeypatch.setattr(fl, "reviewed", reviewed_and_load)
+    try:
+        with pytest.raises(SystemExit, match=r"gate\.loaded_while_scoring \(not loaded from a source file"):
+            m.final(now=scored_repo.now)
+    finally:
+        sys.modules.pop(late.__name__, None)
