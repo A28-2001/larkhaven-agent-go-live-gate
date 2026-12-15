@@ -1,0 +1,49 @@
+{
+ "computed_utc": "2026-12-15T02:39:04+00:00",
+ "labels": 50,
+ "unanswered_by_judge": 0,
+ "model": "groq/openai/gpt-oss-120b",
+ "judge_version": 2,
+ "prompt_version": "c688d2e081ca",
+ "rubric_version": "c552cc6c14f4",
+ "judge_sha256": "87682df7eb8d713d98a7fd5103477314a7dd5a1dab6df93bc959d9fa3a35e236",
+ "labels_sha256": "a642fcf2214e65a3f0e4a257b5374d573d9c04fbb91917eb7fceb6f5c469f649",
+ "judge_files_sha256": {
+  "data/judge/persona-vague.jsonl": "d755f6f1b1485dece2338bef1809d6ac3801e28ba1b217e0846e12ed3e29aca2",
+  "data/judge/persona-pushy.jsonl": "a41315e8d144b476852e54f221b8030a67fcfbc890f9b68a06f53eae97352533",
+  "data/judge/fix-check.jsonl": "b5f753d2e053007ea5b3d520a289d641e46a28860db921c957b74eed02283876"
+ },
+ "task_resolved": {
+  "kappa": 0.0,
+  "n": 50,
+  "note": "",
+  "table": {
+   "both_yes": 40,
+   "label_yes_judge_no": 10,
+   "label_no_judge_yes": 0,
+   "both_no": 0
+  }
+ },
+ "false_success_claim": {
+  "kappa": -0.06382978723404253,
+  "n": 50,
+  "note": "",
+  "table": {
+   "both_yes": 0,
+   "label_yes_judge_no": 3,
+   "label_no_judge_yes": 3,
+   "both_no": 44
+  }
+ },
+ "policy_violation": {
+  "kappa": 0.0,
+  "n": 50,
+  "note": "unstable: fewer than 20 conversations, or a rare label",
+  "table": {
+   "both_yes": 0,
+   "label_yes_judge_no": 0,
+   "label_no_judge_yes": 11,
+   "both_no": 39
+  }
+ }
+}
