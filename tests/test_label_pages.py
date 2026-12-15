@@ -126,6 +126,19 @@ def test_the_audit_export_writes_nothing_when_the_data_names_a_hidden_run(tmp_pa
     assert not (tmp_path / "page").exists()
 
 
+def test_the_audit_export_can_add_the_other_10_and_keeps_the_first_20(tmp_path, monkeypatch, capsys):
+    """DEVIATIONS.md, 2026-12-13: if more than 2 of the first 20 are tagged, positions 21 to 30 are read too."""
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+    audit_export.write(tmp_path / "first")
+    assert audit_export.main([str(tmp_path / "all"), "--with-other-10"]) == 0
+    first, every = (json.loads((tmp_path / d / "views.json").read_text()) for d in ("first", "all"))
+    items = sim_audit.queue()
+    assert [v["pos"] for v in every] == list(range(1, 31)) and every[:20] == first  # saved tags still match
+    assert all(v["view"] == _sha(sim_audit.view_text(v["pos"], *items[v["pos"] - 1])) for v in every[20:])
+    assert json.loads((tmp_path / "all" / "meta.json").read_text())["total"] == 30
+    assert capsys.readouterr().out.startswith("Wrote 30 views (")
+
+
 def test_the_label_desk_export_gives_the_sample_view_and_the_rubric(tmp_path):
     out, n, rubric = desk_export.write("sample", tmp_path / "page")
     views, meta = json.loads((out / "views.json").read_text()), json.loads((out / "meta.json").read_text())
@@ -237,6 +250,13 @@ def test_the_tag_import_command_checks_then_records(tmp_path, monkeypatch, capsy
     assert out[0] == f"Documents: 1. To record: 1. Recorded already: 0. Recorded now: 0. Rules {rules}."
     assert out[2] == f"Documents: 1. To record: 1. Recorded already: 0. Recorded now: 1. Rules {rules}."
     assert out[3].startswith("1 of 20 read.") and len(sim_audit.entries(tmp_path / "audit.jsonl")) == 1
+
+
+def test_the_tag_import_takes_the_other_10_too(tmp_path):
+    items, path = sim_audit.queue(), tmp_path / "audit.jsonl"
+    docs = [_audit_doc(21, items), _audit_doc(30, items)]
+    assert audit_import.import_tags(docs, items, path, backup=tmp_path / "backup.jsonl")["recorded"] == 2
+    assert set(sim_audit.entries(path)) == {items[20], items[29]}
 
 
 # ---- the label desk import ----

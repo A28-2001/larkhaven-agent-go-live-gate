@@ -1,15 +1,21 @@
 """Data for the simulator audit page (index.html here): the first 20 audit conversations as blind, numbered views.
 
     uv run python tools/label_pages/sim_audit/export.py OUT_DIR
+    uv run python tools/label_pages/sim_audit/export.py OUT_DIR --with-other-10
 
 Writes views.json and meta.json into OUT_DIR, a folder outside the repo. The views are the ones
 `gate.sim_audit show` writes, as JSON, each with the fingerprint of its text; meta.json holds the parts of
 docs/simulator_tagging.md the tagger reads on the page, and their fingerprint. Publish index.html with these
 two files. Nothing is written if the data names a run, holds a persona or shows a score (blind_guard.py).
+
+If more than 2 of the first 20 are tagged, the other 10 v1 practice conversations (positions 21 to 30) are
+read too (DEVIATIONS.md, 2026-12-13). --with-other-10 then writes all 30. The first 20 views stay the same, so
+the tags already saved on the page still match their views.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
@@ -65,9 +71,10 @@ def rules_text() -> str:
     return "\n\n".join(keep)
 
 
-def build() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def build(with_other_10: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    items = sim_audit.queue()
     views = []
-    for pos, (task_id, trial) in enumerate(sim_audit.queue()[: sim_audit.FIRST], start=1):
+    for pos, (task_id, trial) in enumerate(items if with_other_10 else items[: sim_audit.FIRST], start=1):
         task, sim = sim_audit._load(task_id, trial)
         views.append({"pos": pos,
                       "view": hashlib.sha256(sim_audit.view_text(pos, task_id, trial).encode()).hexdigest()[:12],
@@ -79,9 +86,9 @@ def build() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     return views, meta
 
 
-def write(out_dir: Path | str) -> tuple[Path, int, str]:
+def write(out_dir: Path | str, with_other_10: bool = False) -> tuple[Path, int, str]:
     out = blind_guard.outside_repo(out_dir)
-    views, meta = build()
+    views, meta = build(with_other_10)
     blind_guard.check(views, runs=(sim_audit.RUN,))  # a view never names its run
     blind_guard.check(meta)  # the rules may: their example is "v1 practice task 20"
     out.mkdir(parents=True, exist_ok=True)
@@ -91,11 +98,14 @@ def write(out_dir: Path | str) -> tuple[Path, int, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    if len(args) != 1:
-        raise SystemExit("Usage: export.py OUT_DIR (a folder outside the repo)")
+    p = argparse.ArgumentParser(description="Data for the simulator audit page.")
+    p.add_argument("out_dir", help="a folder outside the repo")
+    p.add_argument("--with-other-10", action="store_true",
+                   help="all 30: also the other 10 v1 practice conversations (positions 21 to 30), read when more "
+                        "than 2 of the first 20 are tagged")
+    args = p.parse_args(argv)
     sealed_guard.install()
-    out, n, rules = write(args[0])
+    out, n, rules = write(args.out_dir, with_other_10=args.with_other_10)
     print(f"Wrote {n} views ({(out / 'views.json').stat().st_size:,} bytes), rules {rules}")
     return 0
 

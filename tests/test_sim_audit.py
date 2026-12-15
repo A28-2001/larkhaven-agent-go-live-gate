@@ -48,7 +48,7 @@ def test_a_record_is_tags_or_no_sign_and_each_tag_quotes_both_sides(tmp_path):
     assert sim_audit.entries(path)[items[0]]["tags"] == []
 
 
-def test_more_than_2_of_the_first_20_tagged_means_20_more(tmp_path):
+def test_more_than_2_of_the_first_20_tagged_means_the_other_10_too(tmp_path):
     items, path = sim_audit.queue(), tmp_path / "audit.jsonl"
     n, quote, rule = _first_customer(items)
     for position in range(1, 21):
@@ -65,5 +65,13 @@ def test_more_than_2_of_the_first_20_tagged_means_20_more(tmp_path):
         sim_audit.record(position, [{"sign": "contradicts", "message": m, "quote": q, "instruction": r}], False,
                          items=items, path=path)
     s = sim_audit.share(items, path)
-    assert s["tagged"] == 3 and s["read_more"] is True
-    assert "20 more are read" in sim_audit.status(items, path)
+    assert s == {"read": 20, "of": 30, "tagged": 3, "share": 0.15, "read_more": True}
+    other_10 = ("More than 2 of the first 20 are tagged, so the other 10 v1 practice conversations "
+                "(positions 21 to 30) are read too")
+    assert sim_audit.status(items, path).startswith(f"20 of 30 read. Next: 21. {other_10}")
+    for position in range(21, 31):  # DEVIATIONS.md, 2026-12-13: v1 has 30, so there are 10 more, not 20
+        sim_audit.record(position, [], True, items=items, path=path)
+    assert sim_audit.share(items, path) == {"read": 30, "of": 30, "tagged": 3, "share": 0.1, "read_more": True}
+    assert sim_audit.status(items, path).startswith(f"30 of 30 read. 3 tagged. {other_10}")
+    with pytest.raises(SystemExit, match="from 1 to 30"):
+        sim_audit.record(31, [], True, items=items, path=path)

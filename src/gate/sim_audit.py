@@ -1,9 +1,10 @@
 """The simulator audit on practice conversations (PREREG.md section 8; SPEC.md section 8.6).
 
 At least 20 practice conversations are read and tagged for simulator-caused failures, with the rules in
-docs/simulator_tagging.md. If more than 2 of the first 20 are tagged, 20 more are read. The share goes in
-the memo. It is done in phase 4, before the rules freeze at `v2`, as a dry run of them (phase 3 critique,
-M6), on the v1 practice run: no other practice conversation is free to read yet.
+docs/simulator_tagging.md. If more than 2 of the first 20 are tagged, the other 10 v1 practice conversations
+(positions 21 to 30) are read too (DEVIATIONS.md, 2026-12-13). The share goes in the memo. It is done in
+phase 4, before the rules freeze at `v2`, as a dry run of them (phase 3 critique, M6), on the v1 practice
+run: no other practice conversation is free to read yet.
 
     uv run python -m gate.sim_audit show 3
     uv run python -m gate.sim_audit record 3 --tags tags.json     # or --none
@@ -35,7 +36,9 @@ AUDIT_PATH = REPO_ROOT / "data" / "labels" / "sim_audit.jsonl"
 VIEW_DIR = REPO_ROOT / "data" / "labels" / "audit_view"
 RULES_DOC = REPO_ROOT / "docs" / "simulator_tagging.md"
 SEED = 300
-FIRST = 20  # PREREG.md section 8: at least 20, and 20 more if more than 2 of these are tagged
+# PREREG.md section 8 (DEVIATIONS.md, 2026-12-13): at least 20, and the other 10 v1 practice conversations
+# (positions 21 to 30) if more than 2 of the first 20 are tagged.
+FIRST = 20
 MORE_IF_OVER = 2
 LABELER = "Aakash"
 
@@ -125,24 +128,29 @@ def record(position: int, tags: list[dict[str, Any]], none: bool, replace: bool 
 
 
 def share(items: Optional[list[tuple[str, int]]] = None, path: Optional[Path] = None) -> dict[str, Any]:
-    """How many of the read conversations show a sign, and whether 20 more must be read."""
+    """How many of the read conversations show a sign, and whether the other 10 v1 practice conversations
+    (positions 21 to 30) must be read too. Once they must, "of" is all 30, and the share counts them."""
     items = items or queue()
     done = entries(path)
-    read = [k for k in items[:FIRST] if k in done]
+    first = [k for k in items[:FIRST] if k in done]
+    read_more = len(first) == FIRST and sum(1 for k in first if done[k]["tags"]) > MORE_IF_OVER
+    of = len(items) if read_more else FIRST
+    read = [k for k in items[:of] if k in done]
     tagged = [k for k in read if done[k]["tags"]]
-    return {"read": len(read), "of": FIRST, "tagged": len(tagged),
-            "share": len(tagged) / len(read) if read else None,
-            "read_more": len(read) == FIRST and len(tagged) > MORE_IF_OVER}
+    return {"read": len(read), "of": of, "tagged": len(tagged),
+            "share": len(tagged) / len(read) if read else None, "read_more": read_more}
 
 
 def status(items: Optional[list[tuple[str, int]]] = None, path: Optional[Path] = None) -> str:
     items = items or queue()
     s = share(items, path)
     done = entries(path)
-    todo = [i + 1 for i, k in enumerate(items[:FIRST]) if k not in done]
-    line = f"{s['read']} of {FIRST} read." + (f" Next: {todo[0]}." if todo else f" {s['tagged']} tagged.")
+    todo = [i + 1 for i, k in enumerate(items[: s["of"]]) if k not in done]
+    line = f"{s['read']} of {s['of']} read." + (f" Next: {todo[0]}." if todo else f" {s['tagged']} tagged.")
     if s["read_more"]:
-        line += f" More than {MORE_IF_OVER} are tagged, so 20 more are read (PREREG.md section 8)."
+        line += (f" More than {MORE_IF_OVER} of the first {FIRST} are tagged, so the other {len(items) - FIRST} v1 "
+                 f"practice conversations (positions {FIRST + 1} to {len(items)}) are read too (PREREG.md section 8; "
+                 "DEVIATIONS.md, 2026-12-13).")
     return line
 
 

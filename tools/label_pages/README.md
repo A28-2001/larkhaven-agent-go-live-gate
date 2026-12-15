@@ -9,8 +9,8 @@ The code of the phone pages Aakash labels and tags on, with the scripts that fee
   - `export.py`: writes the page's data, `views.json` and `meta.json`.
   - `import_answers.py`: checks pulled answers and records them with `gate.labels`.
 - `sim_audit/`: the simulator audit page (PREREG.md section 8).
-  - `index.html`: the page. "No sign" and "Remove" ask before they drop what a tag holds, and a quote starts empty (critique 3, D9). This fixed version is not published yet: its rules text waits on decision 18.
-  - `export.py` and `import_tags.py`, as above, with `gate.sim_audit`.
+  - `index.html`: the page. "No sign" and "Remove" ask before they drop what a tag holds, and a quote starts empty (critique 3, D9). This fixed version is not published yet.
+  - `export.py` and `import_tags.py`, as above, with `gate.sim_audit`. The export writes the first 20. If more than 2 of them are tagged, the other 10 v1 practice conversations (positions 21 to 30) are read too (DEVIATIONS.md, 2026-12-13): `export.py OUT_DIR --with-other-10` writes all 30. The first 20 views stay the same, so their saved tags still match.
 - `blind_guard.py`: the check each export runs before it writes a file.
 - `page_docs.py`: reads pulled page documents.
 

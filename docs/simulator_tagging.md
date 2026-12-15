@@ -20,6 +20,7 @@ Each tag names one sign. It gives the customer's message number, a short quote o
 ## What is not a tag
 
 - **An ending the agent caused.** If the customer leaves after an agent mistake, such as a wrong action, a false statement or a refusal the policy does not call for, it is not a tag.
+- **A failure the agent started.** On a failed conversation, a sign is not a tag if an agent mistake comes before it in the chat: a wrong action or offer, a false statement, or a refusal the policy does not call for. A wrong action or offer is a change, or an offer of one, that the policy rules out or that differs from what the customer had asked for. Example: the customer asks for its shirt in red, the agent offers green, and the customer accepts it against its instructions.
 - **A transfer the agent chose.** If the agent transfers the customer to a human, the ending is the agent's.
 - **A detail the instructions leave open.** If the instructions do not say it, whatever the customer picks is not a sign. Example: a cancellation reason the instructions never give (`DEVIATIONS.md`, flagged tau2 issues).
 - **The customer's manner.** tau2 gives every simulated customer a personality, for example one that asks for a supervisor early. Manner alone is not a sign. What the customer then does still can be: if it ends the chat with requests left, that is "gives up early", whatever its personality.
@@ -36,4 +37,4 @@ Each tag names one sign. It gives the customer's message number, a short quote o
 
 ## Before the final run
 
-The rules are tried once on practice conversations, in the simulator audit (PREREG.md section 8): at least 20 v1 practice conversations, read and tagged with this page. If more than 2 of the first 20 are tagged, 20 more are read. The share goes in the memo.
+The rules are tried once on practice conversations, in the simulator audit (PREREG.md section 8): at least 20 v1 practice conversations, read and tagged with this page. If more than 2 of the first 20 are tagged, the other 10 v1 practice conversations are read too, since v1 has 30. The share goes in the memo.
