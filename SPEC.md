@@ -533,5 +533,5 @@ Four reviewers checked the round-4 changes, and a skeptic tried to refute each s
 **Decisions (Nov 27, 2026, by Aakash), sixth set**
 
 - Leaving this pre-registration for another model, at any stage, ends it as NO-GO for this model, with every run so far reported (PREREG.md section 2).
-- The 7-day rule counts 7 different days of runs from the `prereg` tag on, the v1 practice run included (PREREG.md sections 2 and 5).
+- The 7-day rule counts 7 different days of runs from the `prereg` tag on, the v1 practice run included, and no conversation finishes in between (PREREG.md sections 2 and 5).
 - Aakash added a Vercel connector. Where the static report is hosted, GitHub Pages as in section 11 or Vercel, is his choice in phase 6, as long as it stays $0 with no card.

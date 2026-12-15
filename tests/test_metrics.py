@@ -330,6 +330,87 @@ def test_the_seven_day_rule_counts_start_days_with_nothing_finished():
     assert m.seven_day_rule(finished, since) is None
 
 
+def _status_row(run, end, wall_h, done, status):
+    return {**_row(run, end, wall_h, done), "status": status}
+
+
+def _noon(day):
+    return f"2026-12-{day:02d}T12:00:00+00:00"
+
+
+def _days(first, last):
+    return [f"2026-12-{d:02d}" for d in range(first, last + 1)]
+
+
+def test_a_close_adds_no_day_to_the_seven_day_rule():
+    """A row that only closes never-finished conversations calls no model, so its day does not count
+    (DEVIATIONS.md, 2026-12-14)."""
+    import datetime as dt
+
+    since = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
+    # 78 finished on Dec 9, then 6 days with nothing finished, then the 2 stuck ones closed on a 7th day.
+    rows = [_status_row("final", _noon(d), 1, 78, "interrupted") for d in range(9, 16)]
+    close = _status_row("final", _noon(16), 0, 78, "closed")
+    assert m.seven_day_rule(rows + [close], since) is None  # before decision 21: Dec 10 to 16, so NO-GO
+    assert m.seven_day_rule(rows + [close], since, close) is None  # the close as the final run's done row
+    assert m.seven_day_rule(rows + [{**close, "status": "closed+unfrozen_code"}], since) is None  # before any "+"
+    # A real start on that day is the 7th.
+    assert m.seven_day_rule(rows + [_status_row("final", _noon(16), 1, 78, "interrupted")], since) == _days(10, 16)
+
+
+def test_a_baseline_close_adds_no_day_and_start_days_after_it_still_count():
+    import datetime as dt
+
+    since = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
+    rows = [_status_row("v1-baseline", _noon(9), 2, 38, "interrupted"),  # 38 finished
+            _status_row("v1-baseline", _noon(10), 0, 38, "closed")]  # the 2 that never finished, closed
+    rows += [_status_row("final", _noon(d), 1, 0, "interrupted") for d in range(11, 17)]  # 6 start days
+    assert m.seven_day_rule(rows, since) is None  # before decision 21: Dec 10 to 16, so NO-GO
+    rows.append(_status_row("final", _noon(17), 1, 0, "interrupted"))
+    assert m.seven_day_rule(rows, since) == _days(11, 17)
+
+
+def test_counting_stops_when_the_final_run_is_done():
+    """A row that starts after the end of the final run's first row marked done adds no day: once it is done, no
+    outage can stop it. A row that starts before that row ends still counts (DEVIATIONS.md, 2026-12-14)."""
+    import datetime as dt
+
+    since = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
+    done = _status_row("final", _noon(10), 2, 80, "complete")
+    practice = [_status_row("v1", _noon(d), 1, 0, "interrupted") for d in range(11, 18)]  # 7 days after it
+    assert m.seven_day_rule([done] + practice, since, done) is None
+    assert m.seven_day_rule([done] + practice, since) == _days(11, 17)  # with no done row there is no cutoff
+    # 6 days with nothing finished, then the final run closed at noon on a 7th day, and a practice row that
+    # starts at 11:00, at noon, or at 12:30.
+    rows = [_status_row("final", _noon(d), 1, 78, "interrupted") for d in range(9, 16)]
+    close = _status_row("final", _noon(16), 0, 78, "closed")
+    for wall_h, counted in ((2, True), (1, True), (0.5, False)):
+        row = _status_row("v1", "2026-12-16T13:00:00+00:00", wall_h, 0, "interrupted")
+        assert m.seven_day_rule(rows + [close, row], since, close) == (_days(10, 16) if counted else None)
+
+
+def test_quota_and_account_stop_days_still_count():
+    """A day counts if the runner is started, so a day the run stops on a quota or an account error counts. If
+    the model is retired, this rule is what ends the evaluation (DEVIATIONS.md, 2026-12-14)."""
+    import datetime as dt
+
+    since = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
+    rows = [_status_row("final", _noon(d), 1, 78, "interrupted") for d in range(9, 15)]
+    rows += [{**_status_row("final", _noon(15), 1, 78, "quota_stop"), "note": "the daily quota is used up"},
+             {**_status_row("final", _noon(16), 0.1, 78, "quota_stop"), "note": "a Google account error"}]
+    done = _status_row("final", _noon(18), 0, 78, "closed")
+    assert m.seven_day_rule(rows + [done], since, done) == _days(10, 16)
+
+
+def test_the_final_runs_complete_row_still_starts_the_count_over():
+    import datetime as dt
+
+    since = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
+    rows = [_status_row("final", _noon(d), 1, 0, "interrupted") for d in range(10, 16)]  # 6 days, nothing finished
+    done = _status_row("final", _noon(16), 3, 80, "complete")  # 80 finished on a 7th day
+    assert m.seven_day_rule(rows + [done], since, done) is None
+
+
 def _final_inputs(n_tasks=40):
     sims = {(str(t), tr): {"termination_reason": "user_stop", "reward_info": {"reward": 1.0}}
             for t in range(1, n_tasks + 1) for tr in (0, 1)}
@@ -642,8 +723,11 @@ def scored_repo(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(m, "RUNS_DIR", tmp_path / "data" / "runs")
     monkeypatch.setattr(ledger, "verify_fingerprints", lambda run_dir, ref=None: [])
-    monkeypatch.setattr(fl, "final_done", lambda ledger_path=None: {"status": "complete",
-                                                                   "timestamp_utc": "2026-12-09T03:00:00+00:00"})
+    # The real final_done, on this repo's ledger: the 7-day rule stops counting at the row it gives, so the two
+    # must agree when a test writes its own ledger (DEVIATIONS.md, 2026-12-14).
+    real_final_done = fl.final_done
+    monkeypatch.setattr(fl, "final_done",
+                        lambda ledger_path=None: real_final_done(ledger_path or tmp_path / "data" / "ledger.csv"))
     monkeypatch.setattr(fl, "deadline", lambda ledger_path=None: dt.datetime(2026, 12, 24, tzinfo=dt.timezone.utc))
     monkeypatch.setattr(fl, "check_second_look_done", lambda *a, **k: ready())
     monkeypatch.setattr(fl, "entries", lambda path=None: [{"utc": "2026-12-12T00:00:00+00:00"}])
@@ -803,6 +887,30 @@ def test_seven_start_days_with_nothing_finished_make_the_score_no_go(scored_repo
     lines.insert(4, f"{day(3).isoformat()},final,interrupted,3600,1")  # one conversation finished on day 3
     (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
     assert m.final(now=scored_repo.now)["decision"] == "GO"
+
+
+def test_closing_the_final_run_on_what_would_be_the_7th_day_is_not_the_7_day_no_go(scored_repo):
+    """The close calls no model, so its day does not count, and it is the final run's done row, where counting
+    stops (DEVIATIONS.md, 2026-12-14)."""
+    import datetime as dt
+    import subprocess
+
+    prereg = dt.datetime.fromisoformat(subprocess.run(
+        ["git", "log", "-1", "--format=%cI", "prereg"], cwd=m.REPO_ROOT, capture_output=True, text=True,
+        check=True).stdout.strip())
+    day = lambda d: (prereg + dt.timedelta(days=d)).astimezone(dt.timezone.utc).replace(hour=12, minute=0, second=0)
+    lines = ["timestamp_utc,run_id,status,wall_seconds,conversations_done"]
+    lines += [f"{day(d).isoformat()},final,interrupted,3600,78" for d in range(1, 8)]  # 78 done, then 6 days
+    lines.append(f"{day(8).isoformat()},final,closed,0,78")  # the 2 stuck ones closed on what would be day 7
+    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    out = m.final(now=scored_repo.now)
+    assert out["decision"] == "GO" and out["reasons"] == []
+    # A real start that day, before the close, is the 7th day.
+    lines.insert(-1, f"{day(8).isoformat()},final,interrupted,3600,78")
+    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    out = m.final(now=scored_repo.now)
+    assert out["decision"] == "NO-GO" and len(out["reasons"]) == 1
+    assert out["reasons"][0].startswith("the runner started on 7 days with no conversation finished: ")
 
 
 @pytest.mark.parametrize("mark", ["policy_mismatch", "unfrozen_code"])

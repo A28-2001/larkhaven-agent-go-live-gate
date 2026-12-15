@@ -439,19 +439,32 @@ def _start(row: dict[str, Any]):
     return (end - dt.timedelta(seconds=float(row.get("wall_seconds") or 0))).astimezone(dt.timezone.utc)
 
 
-def seven_day_rule(rows: list[dict[str, Any]], since: Any) -> Optional[list[str]]:
+def seven_day_rule(rows: list[dict[str, Any]], since: Any,
+                   final_done: Optional[dict[str, Any]] = None) -> Optional[list[str]]:
     """PREREG.md section 2: from the `prereg` tag on, the runner started on 7 different UTC days with no
     conversation finished in between. Each ledger row starts at its end time minus its run time. Returns
-    those 7 days, or None."""
+    those 7 days, or None.
+
+    Which rows add their day (DEVIATIONS.md, 2026-12-14): every run's, a day the run stopped on a quota or
+    account error included, but not a row that only closes never-finished conversations ("closed" before any
+    "+"), which calls no model, and not a row that starts after the final run is done. `final_done` is the
+    final run's first row marked done, as gate.final_labels.final_done gives it: counting stops at its end.
+    Without it there is no cutoff. A finished conversation still starts the count over."""
+    import datetime as dt
+
+    cutoff = None
+    if final_done is not None:
+        cutoff = dt.datetime.fromisoformat(final_done["timestamp_utc"]).astimezone(dt.timezone.utc)
     days: set[str] = set()
     done_before: dict[str, int] = {}
     for r in sorted(rows, key=_start):
         done = int(r.get("conversations_done") or 0)
         new = done - done_before.get(r["run_id"], 0)
         done_before[r["run_id"]] = max(done, done_before.get(r["run_id"], 0))
-        if _start(r) < since:
-            continue
-        days.add(_start(r).date().isoformat())
+        if _start(r) < since or (cutoff is not None and _start(r) > cutoff):
+            continue  # before the `prereg` tag, or after the final run was done
+        if (r.get("status") or "").split("+")[0] != "closed":  # a close calls no model
+            days.add(_start(r).date().isoformat())
         if new > 0:
             days = set()  # a conversation finished: the count starts over
         elif len(days) >= SEVEN_DAYS:
@@ -662,7 +675,7 @@ def _decide(now: Any = None) -> dict[str, Any]:
     prereg = _git_out("log", "-1", "--format=%cI", "prereg").stdout.decode().strip()
     if not prereg:
         raise SystemExit("Refusing to score: the `prereg` tag is missing.")
-    seven = seven_day_rule(rows, dt.datetime.fromisoformat(prereg))
+    seven = seven_day_rule(rows, dt.datetime.fromisoformat(prereg), done)  # `done`: the final run's done row
     if seven:
         reasons.append(f"the runner started on 7 days with no conversation finished: {', '.join(seven)}")
     due = fl.deadline()
