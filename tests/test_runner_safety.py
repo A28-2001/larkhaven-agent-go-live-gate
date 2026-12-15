@@ -242,18 +242,23 @@ def test_busy_and_rate_limited_errors_are_counted_apart():
 # Seen in v1 on Nov 30, 2026 (DEVIATIONS.md). The tests below send Google's replies through the installed LiteLLM.
 
 
-def _litellm_error_for(status: int, state: str, message: str, details: list | None = None) -> Exception:
-    """The exception the installed LiteLLM raises when Google answers with this error."""
+def _litellm_reply(status: int, body: str) -> Exception:
+    """The exception the installed LiteLLM raises when Google's address answers with this status and text."""
     import httpx
     from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
-    body = json.dumps({"error": {"code": status, "message": message, "status": state, "details": details or []}}, indent=2)
     reply = httpx.MockTransport(lambda request: httpx.Response(status, text=body, request=request))
     with pytest.raises(Exception) as e:
         litellm.completion(model="gemini/gemma-4-31b-it", messages=[{"role": "user", "content": "hi"}],
                            api_key="FAKEKEY0000test0000", client=HTTPHandler(client=httpx.Client(transport=reply)),
                            num_retries=0)
     return e.value
+
+
+def _litellm_error_for(status: int, state: str, message: str, details: list | None = None) -> Exception:
+    """The exception the installed LiteLLM raises when Google answers with this error."""
+    body = json.dumps({"error": {"code": status, "message": message, "status": state, "details": details or []}}, indent=2)
+    return _litellm_reply(status, body)
 
 
 def _v1_429(wait: str, quota_id: str = "GenerateContentInputTokensPerModelPerMinute-FreeTier") -> Exception:
@@ -306,12 +311,64 @@ def test_an_ordinary_429_is_still_a_rate_limit():
     assert type(exc) is litellm.RateLimitError and llm_patch.classify(exc) == "rate_limited"
 
 
-def test_a_real_403_and_other_bad_requests_still_fail_at_once():
-    denied = _litellm_error_for(403, "PERMISSION_DENIED", "The caller does not have permission")
+# Google account errors stop the run, like a bad key (DEVIATIONS.md, 2026-12-14). Each one is made by the installed
+# LiteLLM, and the second item is the exception class it raises.
+ACCOUNT_ERRORS = {
+    "403 PERMISSION_DENIED": (
+        lambda: _litellm_error_for(403, "PERMISSION_DENIED", "The caller does not have permission"),
+        litellm.BadRequestError),
+    "404 NOT_FOUND": (
+        lambda: _litellm_error_for(404, "NOT_FOUND", "models/gemma-4-31b-it is not found for API version v1beta, or "
+                                   "is not supported for generateContent. Call ListModels to see the list of "
+                                   "available models and their supported methods."),
+        litellm.NotFoundError),
+    "400 FAILED_PRECONDITION, user location": (
+        lambda: _litellm_error_for(400, "FAILED_PRECONDITION", "User location is not supported for the API use."),
+        litellm.BadRequestError),
+    "400 FAILED_PRECONDITION, country": (
+        lambda: _litellm_error_for(400, "FAILED_PRECONDITION", "Gemini API free tier is not available in your "
+                                   "country. Please enable billing on your project in Google AI Studio."),
+        litellm.BadRequestError),
+}
+
+
+@pytest.mark.parametrize("name", list(ACCOUNT_ERRORS))
+def test_a_google_account_error_stops_the_run_and_later_calls_stop_at_once(name):
+    make, cls = ACCOUNT_ERRORS[name]
+    exc = make()
+    assert type(exc) is cls and llm_patch.classify(exc) == "account"
+    first = _fails([exc])
+    with pytest.raises(llm_patch.QuotaStop, match="^account: ") as raised:
+        llm_patch.with_backoff(first, sleep=lambda s: None, busy_attempts=llm_patch.BUSY_ATTEMPTS)()
+    assert first.calls == 1 and raised.value.gate_kind == "account"  # not retried
+    assert "FAKEKEY" not in str(raised.value)
+    assert llm_patch.QUOTA_STOP.is_set() and llm_patch.STATS["api_error_account"] == 1
+    later = _fails([])
+    with pytest.raises(llm_patch.QuotaStop, match="^account: ") as again:  # every later call, before the model
+        llm_patch.with_backoff(later, sleep=lambda s: None)()
+    assert later.calls == 0 and again.value.gate_kind == "account"
+
+
+def test_the_kinds_checked_before_account_still_win():
+    """Made-up mixes: a 403 that also says the key is bad, or that the model has no free quota, keeps that kind."""
+    bad_key = _litellm_error_for(403, "PERMISSION_DENIED", "API key not valid. Please pass a valid API key.")
+    no_quota = _litellm_error_for(403, "PERMISSION_DENIED", "Quota exceeded for metric: generativelanguage."
+                                  "googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemma-4-31b")
+    assert type(bad_key) is litellm.AuthenticationError and llm_patch.classify(bad_key) == "auth"
+    assert type(no_quota) is litellm.BadRequestError and llm_patch.classify(no_quota) == "no_free_quota"
+
+
+def test_other_bad_requests_and_a_404_without_google_s_status_still_fail_at_once():
     invalid = _litellm_error_for(400, "INVALID_ARGUMENT", "Request contains an invalid argument.")
+    precondition = _litellm_error_for(400, "FAILED_PRECONDITION", "Precondition check failed.")  # no location words
+    country = _litellm_error_for(400, "INVALID_ARGUMENT", "Not available in your country.")  # not FAILED_PRECONDITION
+    plain_404 = _litellm_reply(404, "Not Found")  # no Google error body, so no NOT_FOUND status
     quoted = litellm.BadRequestError(message='the text quotes "code": 429 but Google sent no status',
                                      model="gemma-4-31b-it", llm_provider="gemini")
-    for exc in (denied, invalid, quoted):
+    digits = litellm.BadRequestError(message='the text quotes "code": 403 and PERMISSION_DENIED, but not as '
+                                             "Google's status", model="gemma-4-31b-it", llm_provider="gemini")
+    assert type(plain_404) is litellm.NotFoundError
+    for exc in (invalid, precondition, country, plain_404, quoted, digits):
         calls = []
 
         def bad():
@@ -322,6 +379,9 @@ def test_a_real_403_and_other_bad_requests_still_fail_at_once():
         with pytest.raises(type(exc)):
             llm_patch.with_backoff(bad, sleep=lambda s: None, busy_attempts=llm_patch.BUSY_ATTEMPTS)()
         assert len(calls) == 1
+    assert not llm_patch.QUOTA_STOP.is_set()
+    # A 429 with "403" in its wait time is still a rate limit, waited out as before (test above).
+    assert llm_patch.classify(_v1_429("18.764474034")) == "rate_limited"
 
 
 def _fails(errors: list[Exception]):
@@ -606,19 +666,30 @@ def test_a_failed_gemini_call_never_puts_the_key_in_a_run_file(tmp_path, monkeyp
 
     fake, project = "FAKEKEY0000test0000", "987654321098"
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)  # the URL pattern alone must catch it
-    body = json.dumps({"error": {"code": 403, "status": "PERMISSION_DENIED", "message": (
-        f"Generative Language API has not been used in project {project} before or it is disabled."),
-        "details": [{"metadata": {"consumer": f"projects/{project}", "containerInfo": project,
-                                  "activationUrl": f"https://console.developers.google.com/apis?project={project}"}}]}})
-    busy = httpx.MockTransport(lambda request: httpx.Response(403, text=body, request=request))
-    client = HTTPHandler(client=httpx.Client(transport=busy))
-    call = llm_patch.with_backoff(litellm.completion, max_attempts=2, sleep=lambda s: None)
+    details = [{"metadata": {"consumer": f"projects/{project}", "containerInfo": project,
+                             "activationUrl": f"https://console.developers.google.com/apis?project={project}"}}]
 
-    def run_fn():
-        call(model="gemini/gemma-4-31b-it", messages=[{"role": "user", "content": "hi"}], api_key=fake,
-             client=client, num_retries=0)
+    def gemini_call(code: int, status: str, message: str):
+        body = json.dumps({"error": {"code": code, "status": status, "message": message, "details": details}})
+        reply = httpx.MockTransport(lambda request: httpx.Response(code, text=body, request=request))
+        client = HTTPHandler(client=httpx.Client(transport=reply))
+        call = llm_patch.with_backoff(litellm.completion, max_attempts=2, sleep=lambda s: None)
+        return lambda: call(model="gemini/gemma-4-31b-it", messages=[{"role": "user", "content": "hi"}],
+                            api_key=fake, client=client, num_retries=0)
 
-    sim = run_with_retry(run_fn, task=SimpleNamespace(id="5"), trial=0, seed=1, max_retries=0, retry_delay=0,
+    # A Google account error stops the run (DEVIATIONS.md, 2026-12-14), so tau2 saves no traceback for it. Its
+    # message goes to the ledger note and the attempt log, and it holds neither the key nor the project.
+    disabled = gemini_call(403, "PERMISSION_DENIED",
+                           f"Generative Language API has not been used in project {project} before or it is disabled.")
+    with pytest.raises(llm_patch.QuotaStop) as stopped:
+        run_with_retry(disabled, task=SimpleNamespace(id="5"), trial=0, seed=1, max_retries=0, retry_delay=0,
+                       console_display=False)
+    assert fake not in str(stopped.value) and project not in str(stopped.value)
+    llm_patch.QUOTA_STOP.clear()
+    llm_patch.STOP_REASON.clear()
+    # An error that fails only its conversation: tau2 saves its traceback, with the key in the URL.
+    invalid = gemini_call(400, "INVALID_ARGUMENT", f"Request for project {project} contains an invalid argument.")
+    sim = run_with_retry(invalid, task=SimpleNamespace(id="5"), trial=0, seed=1, max_retries=0, retry_delay=0,
                          console_display=False)
     assert fake in sim.info["error_traceback"]  # what tau2 saves: the leak this test guards against
     results = tmp_path / "results.json"

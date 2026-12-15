@@ -704,6 +704,26 @@ def test_a_deviation_written_before_v1_does_not_cover_a_later_change(tmp_path, m
         runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
 
 
+def test_the_decision_19_row_lets_the_final_run_take_the_llm_patch_change(tmp_path, monkeypatch):
+    """The row in DEVIATIONS.md for Google account errors (2026-12-14), as written, is one the v1 to v2 check takes:
+    dated, approved by Aakash with a date, and naming `src/gate/llm_patch.py` in backticks."""
+    rows = runner.deviation_rows((runner.REPO_ROOT / "DEVIATIONS.md").read_text())
+    row = next(r for r in rows if r.startswith("| 2026-12-14 |") and "Google account errors" in r)
+    assert runner.APPROVED_ROW.match(row) and "`src/gate/llm_patch.py`" in row
+    git = _repo(tmp_path, monkeypatch)
+    repo, spec, none = runner.REPO_ROOT, _final_spec(), tmp_path / "none.csv"
+    git("tag", "v1")
+    _v2_files(git, repo)
+    _commit(git, repo, "src/gate/llm_patch.py", "# Google account errors stop the run\n")
+    git("tag", "v2")
+    with pytest.raises(SystemExit, match="added between `v1` and `v2`: src/gate/llm_patch.py"):
+        runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
+    _commit(git, repo, "DEVIATIONS.md", deviations(row))
+    git("tag", "-f", "v2")
+    with pytest.raises(SystemExit, match="no finished sealed baseline"):  # past the v1 to v2 check now
+        runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
+
+
 def test_an_old_deviation_row_edited_after_v1_is_refused(tmp_path, monkeypatch):
     """Rows are only ever added. An edited old row would otherwise read as a new one (DEVIATIONS.md, 2026-12-04)."""
     git = _repo(tmp_path, monkeypatch)

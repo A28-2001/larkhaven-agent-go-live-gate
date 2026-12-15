@@ -5,6 +5,7 @@ is the real runner: the tag, config, manifest, task and policy checks, the seal,
 ledger, and when a score is shown.
 """
 
+import csv
 import json
 import shutil
 import subprocess
@@ -50,8 +51,9 @@ def _sealed_repo(tmp_path: Path, monkeypatch):
     return repo, git, backup
 
 
-def _fake_run_tasks(policy: str, stop_after=None):
-    """Stands in for tau2's run_tasks: odd task IDs succeed. With stop_after, a quota stop."""
+def _fake_run_tasks(policy: str, stop_after=None, stop=None):
+    """Stands in for tau2's run_tasks: odd task IDs succeed. With stop_after, a quota stop: stop(tasks) raises it,
+    or a daily cap if stop is not given."""
     from tau2.utils.errors import NonRetryableError
 
     def run_tasks(config, tasks, save_path, save_dir, evaluation_type, console_display):
@@ -67,6 +69,8 @@ def _fake_run_tasks(policy: str, stop_after=None):
         save_path.parent.mkdir(parents=True, exist_ok=True)
         save_path.write_text(json.dumps({"simulations": sims, "tasks": [], "info": {}}))
         if stop_after is not None:
+            if stop is not None:
+                stop(tasks)
             raise NonRetryableError("daily_cap: test quota stop")
 
     return run_tasks
@@ -141,3 +145,47 @@ def test_a_sealed_baseline_and_final_run_from_start_to_finish(tmp_path, monkeypa
     git("commit", "-qm", "late fix")
     with pytest.raises(SystemExit, match="changed since `v2`"):
         runner.main([str(final), "--confirm-test"])
+
+
+def test_a_google_account_error_ends_the_run_as_a_quota_stop(tmp_path, monkeypatch, capsys):
+    """DEVIATIONS.md, 2026-12-14: it stops the run like a bad key, its fail line is a stop, and the advice is to fix
+    the account and run the same command again. The model call goes through llm_patch and tau2's retry wrapper."""
+    import threading
+    from collections import Counter
+
+    import litellm
+    from tau2.runner import batch
+
+    from gate import metrics
+
+    repo, git, backup = _sealed_repo(tmp_path, monkeypatch)
+    for name, fresh in (("QUOTA_STOP", threading.Event()), ("STOP_REASON", {}), ("STATS", Counter())):
+        monkeypatch.setattr(llm_patch, name, fresh)  # this test's stop stays in this test
+    monkeypatch.setattr(batch, "run_with_retry", batch.run_with_retry)  # the runner wraps it: undone after the test
+    # The class and text LiteLLM 1.82.6 gives Google's 403 (tests/test_runner_safety.py sends one through LiteLLM).
+    denied = litellm.BadRequestError(
+        message='GeminiException BadRequestError - {"error": {"code": 403, "message": "The caller does not have '
+                'permission", "status": "PERMISSION_DENIED", "details": []}}',
+        model="gemma-4-31b-it", llm_provider="gemini")
+
+    def model_call():
+        raise denied
+
+    def stop(tasks):  # the next conversation's first model call meets the account error
+        batch.run_with_retry(lambda: llm_patch.with_backoff(model_call, sleep=lambda s: None)(), task=tasks[-1],
+                             trial=0, seed=1, max_retries=2, retry_delay=0, console_display=False)
+
+    policy = (repo / "client" / "policy.md").read_text()
+    monkeypatch.setattr(batch, "run_tasks", _fake_run_tasks(policy, stop_after=20, stop=stop))
+    assert runner.main([str(repo / "configs" / "v1-baseline.yaml"), "--confirm-test"]) == 1
+    out = capsys.readouterr().out
+    assert "v1-baseline: quota_stop." in out and "API errors by kind: {'account': 1}." in out
+    assert "Fix the account: its key, project, model access or location. Then rerun the same command" in out
+    assert "after the quota resets" not in out
+    with (repo / "data" / "ledger.csv").open() as f:
+        row = list(csv.DictReader(f))[-1]
+    assert row["status"] == "quota_stop" and row["note"].startswith("account: ")
+    run_dir = repo / "data" / "runs" / "v1-baseline"
+    fails = [e for e in map(json.loads, (run_dir / ledger.ATTEMPTS).read_text().splitlines()) if e["event"] == "fail"]
+    assert [(e["stop"], e["kind"], e["error_type"]) for e in fails] == [(True, "account", "QuotaStop")]  # one try
+    assert metrics._reruns(run_dir) == set() and metrics._failed_for_good(run_dir) == set()

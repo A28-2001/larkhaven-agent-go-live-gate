@@ -6,9 +6,12 @@
    provider says how long to wait (Gemini "retryDelay", Groq "try again in"), we wait
    at least that long. A provider that says it is overloaded gets more attempts.
 2. Bad-key, no-free-quota and daily-cap errors stop the whole run (tau2 NonRetryableError),
-   so a spent quota does not burn through the remaining tasks. Rerun the same command after
-   the quota resets: tau2 skips finished conversations and retries failed ones. A request too
-   large for the free limits fails only its own conversation, as an infrastructure error.
+   so a spent quota does not burn through the remaining tasks. So do Google account errors: a key
+   or project without permission (403), a model it cannot reach (404), or a location Google does
+   not serve (400). They are read from Google's own status in the error, not from its digits
+   (DEVIATIONS.md, 2026-12-14). Rerun the same command after the quota resets, or once the account
+   is fixed: tau2 skips finished conversations and retries failed ones. A request too large for
+   the free limits fails only its own conversation, as an infrastructure error.
 3. A lost connection or a timeout that outlasts its retries stops the whole run too, as an
    interrupt (NetworkStop): a sleeping Mac or a dropped network is not a failure of the
    conversation. Every request has an explicit time limit (DEVIATIONS.md, 2026-12-04).
@@ -29,7 +32,7 @@ from typing import Any, Callable, Optional
 
 STATS: Counter = Counter()
 _STATS_LOCK = threading.Lock()
-# Set once the run must stop: a key or quota error (QuotaStop), or a lost network (NetworkStop).
+# Set once the run must stop: a key, quota or account error (QuotaStop), or a lost network (NetworkStop).
 # Every later call raises the same stop at once.
 QUOTA_STOP = threading.Event()
 STOP_REASON: dict[str, Any] = {}
@@ -47,13 +50,24 @@ NO_FREE_QUOTA = re.compile(r"limit: 0\b")
 # too_large is not here: a request over the free limits can never pass, but it fails only its own
 # conversation (tau2 retries it, then records an infrastructure error and goes on). Stopping the whole
 # run would replay the same conversation on every resume and never finish (PREREG.md section 4).
-STOP_KINDS = ("auth", "no_free_quota", "daily_cap")
+STOP_KINDS = ("auth", "no_free_quota", "daily_cap", "account")
 # Words that mean the provider is overloaded, in any error: not our own limit, and not a plain 500.
 BUSY_MARKERS = ("high demand", "overloaded", "capacity")
 # LiteLLM 1.82.6 raises BadRequestError for a Gemini error with the digits "403" anywhere in its text, unless
 # an earlier check matches. A 429's wait time can hold them: "Please retry in 18.764474034s" did (v1, task 96).
 # Trust Google's own status instead (DEVIATIONS.md, Nov 30, 2026).
 GEMINI_429 = re.compile(r'"code":\s*429\b.*"status":\s*"resource_exhausted"', re.DOTALL)
+# Google account errors, which would fail every later conversation, so they stop the run like a bad key
+# (DEVIATIONS.md, 2026-12-14): the key or project has no permission (403 PERMISSION_DENIED), the model is out of
+# its reach (404 NOT_FOUND), or Google does not serve where the run is (400 FAILED_PRECONDITION with "User location
+# is not supported for the API use", or "Gemini API free tier is not available in your country"). As with
+# GEMINI_429, read from Google's own code and status in the error, and for the 400 one of those two phrases too.
+# LiteLLM 1.82.6 raises BadRequestError with status_code 403 for the first, NotFoundError for the second and
+# BadRequestError for the third.
+GOOGLE_DENIED = re.compile(r'"code":\s*403\b.*"status":\s*"permission_denied"', re.DOTALL)
+GOOGLE_NOT_FOUND = re.compile(r'"code":\s*404\b.*"status":\s*"not_found"', re.DOTALL)
+GOOGLE_PRECONDITION = re.compile(r'"code":\s*400\b.*"status":\s*"failed_precondition"', re.DOTALL)
+LOCATION_MARKERS = ("user location is not supported", "not available in your country")
 # Attempts for one call while the provider says it is overloaded, as install() sets it: 14 to 28 minutes of
 # waiting. Other retried errors keep with_backoff's 12 (DEVIATIONS.md, Nov 30, 2026).
 BUSY_ATTEMPTS = 20
@@ -85,7 +99,7 @@ def _non_retryable_base() -> type[Exception]:
 
 
 class QuotaStop(_non_retryable_base()):
-    """A limit that retrying cannot fix today. Stops the run; resume later."""
+    """A limit that retrying cannot fix today, or an account to fix first. Stops the run; resume later."""
 
 
 class NetworkStop(_non_retryable_base()):
@@ -114,7 +128,12 @@ def _stop(cls: type, kind: str, reason: str) -> BaseException:
 def classify(exc: Exception) -> str:
     """Return the error kind.
 
-    Stops the run: 'auth', 'no_free_quota', 'daily_cap'.
+    Stops the run: 'auth', 'no_free_quota', 'daily_cap', 'account'.
+    'account' is a Google account error, read from Google's own code and status in the error: a 403 with
+    PERMISSION_DENIED, a 404 with NOT_FOUND, or a 400 with FAILED_PRECONDITION and "User location is not
+    supported" or "not available in your country". It is checked last, so every other kind still wins
+    wherever it matches. Only an error that would otherwise be 'fatal' can be 'account' (DEVIATIONS.md,
+    2026-12-14).
     Raised at once, failing only that conversation: 'too_large', 'fatal'.
     Retried: 'busy' (the provider is overloaded, e.g. Gemini 503 "high demand"),
     'rate_limited' (our own per-minute limit), 'retryable' (connection errors, timeouts).
@@ -140,6 +159,9 @@ def classify(exc: Exception) -> str:
         return "busy" if any(m in msg for m in BUSY_MARKERS) else "rate_limited"
     if isinstance(exc, (litellm.APIConnectionError, litellm.Timeout)):
         return "retryable"
+    if (GOOGLE_DENIED.search(msg) or GOOGLE_NOT_FOUND.search(msg)
+            or (GOOGLE_PRECONDITION.search(msg) and any(m in msg for m in LOCATION_MARKERS))):
+        return "account"
     return "fatal"
 
 

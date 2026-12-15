@@ -148,6 +148,18 @@ def test_failures_on_3_utc_days_are_a_failure_for_good(tmp_path):
     assert m._failed_for_good(tmp_path) == {("1", 0)}
 
 
+def test_an_account_stop_counts_in_neither_the_rerun_check_nor_the_3_day_rule(tmp_path):
+    """DEVIATIONS.md, 2026-12-14: a Google account error stops the run, and its fail line is a stop, as the attempt
+    log writes it (tests/test_sealed_e2e.py). Before, the same error was 'fatal' and counted in both."""
+    days = ["2026-12-05T23:00:00+00:00", "2026-12-06T00:30:00+00:00", "2026-12-07T10:00:00+00:00"]
+    stop = {"event": "fail", "task_id": "1", "trial": 0, "stop": True, "kind": "account", "error_type": "QuotaStop"}
+    _attempts(tmp_path, [{**stop, "utc": u} for u in days])
+    assert m._reruns(tmp_path) == set() and m._failed_for_good(tmp_path) == set()
+    fatal = {**stop, "stop": False, "kind": "fatal", "error_type": "BadRequestError"}
+    _attempts(tmp_path, [{**fatal, "utc": u} for u in days])
+    assert m._reruns(tmp_path) == {("1", 0)} and m._failed_for_good(tmp_path) == {("1", 0)}
+
+
 def test_a_conversation_failed_for_good_stays_a_failure_after_a_resume_finishes_it(tmp_path, monkeypatch):
     import gzip
     import json

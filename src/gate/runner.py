@@ -1162,7 +1162,7 @@ def record_run_end(spec: RunSpec, args: argparse.Namespace, state: dict[str, Any
     baseline: a score at every quota stop would reveal single tasks, and the final run's score is
     first computed after the tagging (PREREG.md sections 3 and 4). Returns the final status.
     """
-    from gate import policy_patch
+    from gate import llm_patch, policy_patch
 
     if results_path.exists():
         ledger.append_infra_log(results_path, run_dir)
@@ -1226,6 +1226,9 @@ def record_run_end(spec: RunSpec, args: argparse.Namespace, state: dict[str, Any
         print("This sealed run is void (PREREG.md section 3). It is never resumed or rerun.")
     elif "policy_mismatch" in status:
         print("Do not resume a run that used the wrong policy. Fix the cause and start a new run_id.")
+    elif status.split("+")[0] == "quota_stop" and llm_patch.STOP_REASON.get("kind") == "account":
+        print("A Google account error stopped the run (DEVIATIONS.md, 2026-12-14). Fix the account: its key, "
+              "project, model access or location. Then rerun the same command to resume.")
     elif status.split("+")[0] in ("quota_stop", "incomplete", "interrupted"):
         print("Rerun the same command to resume (after the quota resets, if it was a quota stop).")
     if note:
