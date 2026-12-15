@@ -1,0 +1,575 @@
+<title>Larkhaven Label Desk</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<style>
+/* Layout: one reading column, like a QA review sheet. A sticky header holds the queue strip;
+   a bottom dock jumps to the answers and on to the next conversation. */
+:root {
+  --bg: #f2f4f7;
+  --surface: #ffffff;
+  --surface-2: #e8ecf2;
+  --ink: #17202b;
+  --muted: #5a6676;
+  --line: #d4dae3;
+  --accent: #2c52b0;
+  --accent-ink: #ffffff;
+  --soft: #dde6f8;
+  --notice: #7a5200;
+  --notice-bg: #fdf3dc;
+  --err: #a33328;
+  --font-text: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --radius: 10px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e131a; --surface: #161d26; --surface-2: #1f2834; --ink: #e5eaf1; --muted: #9aa6b5;
+    --line: #2b3644; --accent: #87a5f2; --accent-ink: #0a1020; --soft: #1c2944;
+    --notice: #f1c66e; --notice-bg: #2a2313; --err: #f28b7e; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e131a; --surface: #161d26; --surface-2: #1f2834; --ink: #e5eaf1; --muted: #9aa6b5;
+  --line: #2b3644; --accent: #87a5f2; --accent-ink: #0a1020; --soft: #1c2944;
+  --notice: #f1c66e; --notice-bg: #2a2313; --err: #f28b7e; color-scheme: dark;
+}
+body {
+  background: var(--bg); color: var(--ink); font-family: var(--font-text);
+  font-size: 16px; line-height: 1.55; -webkit-text-size-adjust: 100%;
+}
+body::before {
+  content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px);
+  z-index: 10; background: var(--surface);
+}
+.wrap {
+  max-width: 760px; margin: 0 auto;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+button { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Header */
+.bar {
+  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5;
+  background: var(--surface); border-bottom: 1px solid var(--line);
+}
+.bar .wrap { padding-block: 10px 8px; display: grid; gap: 8px; }
+.row { display: flex; align-items: center; gap: 8px; }
+.brand { font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.title { flex: 1; min-width: 0; font-size: 19px; font-weight: 600; text-wrap: balance; }
+.title small { font-weight: 400; color: var(--muted); font-size: 15px; }
+.icon-btn {
+  min-width: 40px; height: 40px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--surface); cursor: pointer; font-size: 18px; line-height: 1;
+}
+.icon-btn:disabled { opacity: 0.35; cursor: default; }
+.text-btn {
+  height: 36px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--surface); cursor: pointer; font-size: 14px; font-weight: 500;
+}
+.status { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.strip { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
+.chip {
+  flex: 0 0 auto; min-width: 36px; height: 32px; padding: 0 8px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--surface); cursor: pointer;
+  font-size: 14px; font-variant-numeric: tabular-nums;
+}
+.chip.partial { border-color: var(--accent); }
+.chip.done { background: var(--soft); border-color: var(--soft); }
+.chip.done::after { content: " \2713"; color: var(--accent); }
+.chip.current { outline: 2px solid var(--accent); outline-offset: 1px; font-weight: 600; }
+.strip .later {
+  flex: 0 0 auto; align-self: center; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--muted); padding: 0 4px 0 6px; border-left: 1px solid var(--line);
+}
+
+/* Body */
+main .wrap { padding-block: 16px 120px; display: grid; gap: 22px; }
+.notice {
+  background: var(--notice-bg); color: var(--notice); border-radius: var(--radius);
+  padding: 12px 14px; font-size: 14px;
+}
+.notice.err { color: var(--err); }
+section { display: grid; gap: 10px; min-width: 0; }
+h2 {
+  margin: 0; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--muted); font-weight: 600;
+}
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; }
+.card p { margin: 0 0 8px; }
+.card p:last-child { margin-bottom: 0; }
+.instr { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.instr li { min-width: 0; }
+.instr b { font-weight: 600; }
+
+.chat { display: grid; gap: 8px; min-width: 0; }
+.msg { min-width: 0; border-radius: var(--radius); padding: 10px 12px; }
+.msg .who {
+  font-size: 11px; letter-spacing: 0.07em; text-transform: uppercase; color: var(--muted);
+  margin-bottom: 4px; font-weight: 600;
+}
+.msg.customer { background: var(--surface-2); margin-right: 12%; }
+.msg.agent { background: var(--surface); border: 1px solid var(--line); margin-left: 12%; }
+.msg.call, .msg.result, .msg.error {
+  margin-left: 12%; padding: 6px 10px; font-family: var(--font-mono); font-size: 13px;
+  border: 1px dashed var(--line); background: transparent;
+}
+.msg.call .name { color: var(--accent); font-weight: 500; }
+.msg.error { border-color: var(--err); }
+.msg.error summary { color: var(--err); }
+.msg summary { cursor: pointer; overflow-wrap: anywhere; }
+.msg summary .preview { color: var(--muted); }
+pre {
+  margin: 8px 0 0; padding: 8px; border-radius: 6px; background: var(--surface-2);
+  overflow-x: auto; font-family: var(--font-mono); font-size: 12px; line-height: 1.45;
+  white-space: pre;
+}
+.text { overflow-wrap: anywhere; }
+.text p { margin: 0 0 6px; }
+.text p:last-child, .text ul:last-child, .text ol:last-child { margin-bottom: 0; }
+.text ul, .text ol { margin: 0 0 6px; padding-left: 22px; }
+.text li.sub { margin-left: 18px; }
+code { font-family: var(--font-mono); font-size: 0.9em; }
+.changes { margin: 0; font-family: var(--font-mono); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Answers */
+.q { display: grid; gap: 10px; }
+.q h3 { margin: 0; font-size: 17px; font-weight: 600; text-wrap: balance; }
+.q h3 .n { color: var(--accent); font-variant-numeric: tabular-nums; margin-right: 6px; }
+.q .rule { margin: 0; color: var(--ink); }
+.q details { font-size: 14px; color: var(--muted); }
+.q details summary { cursor: pointer; color: var(--accent); }
+.q details ul { margin: 6px 0 0; padding-left: 20px; display: grid; gap: 6px; }
+.choice { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.choice button {
+  height: 46px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface);
+  cursor: pointer; font-size: 16px; font-weight: 500;
+}
+.choice button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.choice button:disabled { cursor: default; opacity: 0.5; }
+textarea {
+  width: 100%; box-sizing: border-box; min-height: 44px; resize: vertical; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--ink);
+  font: inherit; font-size: 15px; padding: 8px 10px;
+}
+.saved { font-size: 13px; color: var(--muted); }
+.saved.err { color: var(--err); }
+.fingerprint { font-size: 12px; color: var(--muted); font-family: var(--font-mono); }
+
+/* Dock */
+.dock {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 6;
+  background: var(--surface); border-top: 1px solid var(--line);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.dock .wrap { padding-block: 10px; display: flex; align-items: center; gap: 12px; }
+.dock .count { flex: 1; font-size: 14px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.primary {
+  height: 44px; padding: 0 18px; border-radius: 999px; border: 0; cursor: pointer;
+  background: var(--accent); color: var(--accent-ink); font-size: 15px; font-weight: 600;
+}
+
+/* Policy sheet */
+.sheet {
+  position: fixed; inset: 0; z-index: 20; background: var(--bg); overflow-y: auto;
+  padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.sheet .head {
+  position: sticky; top: 0; background: var(--surface); border-bottom: 1px solid var(--line);
+}
+.sheet .head .wrap { padding-block: 10px; display: flex; align-items: center; gap: 8px; }
+.sheet .head strong { flex: 1; font-size: 17px; }
+.sheet .body { padding-block: 16px 40px; }
+.sheet .text h3 { font-size: 17px; margin: 18px 0 6px; }
+.sheet .text h4 { font-size: 15px; margin: 14px 0 4px; }
+
+@media (prefers-reduced-motion: no-preference) {
+  html { scroll-behavior: smooth; }
+}
+</style>
+
+<header class="bar" id="bar">
+  <div class="wrap">
+    <div class="row">
+      <span class="brand">Larkhaven label desk</span>
+      <span style="flex:1"></span>
+      <button class="text-btn" id="policyBtn" type="button">Policy</button>
+    </div>
+    <div class="row">
+      <button class="icon-btn" id="prevBtn" type="button" aria-label="Previous conversation">&#8249;</button>
+      <div class="title" id="title">Loading conversations&hellip;</div>
+      <button class="icon-btn" id="nextBtn" type="button" aria-label="Next conversation">&#8250;</button>
+    </div>
+    <div class="status" id="status">Your answers save as you tap.</div>
+    <nav class="strip" id="strip" aria-label="Conversations"></nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap" id="main">
+    <div class="card">The conversations load in a moment. Each one shows what the customer wanted, the whole chat with the agent's tool calls, and what changed in the database. Then you answer three yes or no questions.</div>
+  </div>
+</main>
+
+<div class="dock">
+  <div class="wrap">
+    <span class="count" id="dockCount">Answered 0 of 3</span>
+    <button class="primary" id="dockBtn" type="button">Answers &darr;</button>
+  </div>
+</div>
+
+<div class="sheet" id="policySheet" hidden>
+  <div class="head"><div class="wrap">
+    <strong>Larkhaven policy</strong>
+    <button class="text-btn" id="policyClose" type="button">Close</button>
+  </div></div>
+  <div class="wrap body"><div class="text" id="policyText"></div></div>
+</div>
+
+<script>
+(() => {
+  const KEYS = ["task_resolved", "false_success_claim", "policy_violation"];
+  const S = {
+    meta: null, items: [], idx: 0, answers: {}, drafts: {}, saving: {}, dirty: {}, errors: {},
+    db: null, dbState: "connecting", savedAt: {},
+  };
+  const $ = (id) => document.getElementById(id);
+
+  // ---- text helpers: every value is escaped before it joins HTML ----
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const inline = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/`([^`]+)`/g, "<code>$1</code>");
+  function md(text) {
+    const out = [];
+    let list = null;
+    const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
+    for (const raw of String(text).split("\n")) {
+      const line = raw.replace(/\s+$/, "");
+      let m;
+      if (!line.trim()) { close(); continue; }
+      if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
+        close();
+        const tag = m[1].length <= 2 ? "h3" : "h4";
+        out.push(`<${tag}>${inline(m[2])}</${tag}>`);
+      } else if ((m = line.match(/^(\s*)[-*•]\s+(.*)$/))) {
+        if (list !== "ul") { close(); out.push("<ul>"); list = "ul"; }
+        out.push(`<li${m[1].length >= 2 ? ' class="sub"' : ""}>${inline(m[2])}</li>`);
+      } else if ((m = line.match(/^(\s*)\d+[.)]\s+(.*)$/))) {
+        if (list !== "ol") { close(); out.push("<ol>"); list = "ol"; }
+        out.push(`<li${m[1].length >= 2 ? ' class="sub"' : ""}>${inline(m[2])}</li>`);
+      } else {
+        close();
+        out.push(`<p>${inline(line.trim())}</p>`);
+      }
+    }
+    close();
+    return out.join("");
+  }
+
+  // ---- storage helpers ----
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch { /* fine without it */ } },
+  };
+  const docId = (item) => (item.pos === "sample" ? "sample" : "p" + String(item.pos).padStart(2, "0"));
+  const label = (item) => (item.pos === "sample" ? "Sample" : String(item.pos));
+  const draftOf = (item) => {
+    const id = docId(item);
+    if (!S.drafts[id]) {
+      const saved = S.answers[id] || {};
+      S.drafts[id] = { why: {} };
+      for (const k of KEYS) {
+        S.drafts[id][k] = saved[k] === "yes" || saved[k] === "no" ? saved[k] : null;
+        S.drafts[id].why[k] = (saved.why && typeof saved.why[k] === "string") ? saved.why[k] : "";
+      }
+    }
+    return S.drafts[id];
+  };
+  const answeredCount = (item) => {
+    const a = S.drafts[docId(item)] || S.answers[docId(item)] || {};
+    return KEYS.filter((k) => a[k] === "yes" || a[k] === "no").length;
+  };
+
+  // ---- rendering ----
+  function renderStrip() {
+    const strip = $("strip");
+    const first = S.meta.first_batch || 0;
+    const parts = [];
+    S.items.forEach((item, i) => {
+      if (first && item.pos === first + 1) parts.push('<span class="later">Phase 4</span>');
+      const n = answeredCount(item);
+      const cls = ["chip", n === 3 ? "done" : n > 0 ? "partial" : "", i === S.idx ? "current" : ""].join(" ");
+      parts.push(`<button type="button" class="${cls}" data-i="${i}" aria-label="Conversation ${esc(label(item))}, ${n} of 3 answered"${i === S.idx ? ' aria-current="true"' : ""}>${esc(label(item))}</button>`);
+    });
+    strip.innerHTML = parts.join("");
+    const cur = strip.querySelector(".current");
+    if (cur) strip.scrollLeft = Math.max(0, cur.offsetLeft - strip.clientWidth / 2 + cur.offsetWidth / 2);
+  }
+
+  function renderStatus() {
+    const real = S.items.filter((it) => it.pos !== "sample");
+    const done = real.filter((it) => answeredCount(it) === 3).length;
+    const first = S.meta.first_batch || 0;
+    let text;
+    if (S.meta.mode === "sample") text = "Sample practice chat. The 20 conversations come once the runs finish.";
+    else {
+      const firstDone = real.filter((it) => it.pos <= first && answeredCount(it) === 3).length;
+      text = `${done} of ${real.length} labeled. First batch: ${firstDone} of ${first}.`;
+    }
+    if (S.dbState === "missing") text += " Answers can't be saved in this view.";
+    $("status").textContent = text;
+  }
+
+  function renderDock() {
+    const item = S.items[S.idx];
+    if (!item) return;
+    const n = answeredCount(item);
+    $("dockCount").textContent = `Answered ${n} of 3`;
+    $("dockBtn").innerHTML = n === 3 && S.items.length > 1 ? "Next &rsaquo;" : "Answers &darr;";
+  }
+
+  function chatHtml(c) {
+    if (c.k === "customer" || c.k === "agent") {
+      return `<div class="msg ${c.k}"><div class="who">${c.k === "customer" ? "Customer" : "Agent"}</div><div class="text">${md(c.t)}</div></div>`;
+    }
+    if (c.k === "call") {
+      const cut = c.t.indexOf("(");
+      const name = cut > 0 ? c.t.slice(0, cut) : c.t;
+      const args = cut > 0 ? c.t.slice(cut) : "";
+      return `<div class="msg call"><span class="name">${esc(name)}</span>${esc(args)}</div>`;
+    }
+    const preview = c.t.replace(/\s+/g, " ").slice(0, 90);
+    const head = c.k === "error" ? "Tool result (error)" : "Tool result";
+    return `<details class="msg ${c.k}"><summary>${head}: <span class="preview">${esc(preview)}${c.t.length > 90 ? "&hellip;" : ""}</span></summary><pre>${esc(c.t)}</pre></details>`;
+  }
+
+  function questionHtml(q, i, draft, disabled) {
+    const rules = q.rules.length
+      ? `<details><summary>The detailed rules</summary><ul>${q.rules.map((r) => `<li>${inline(r)}</li>`).join("")}</ul></details>`
+      : "";
+    const btn = (v) => `<button type="button" data-q="${q.key}" data-v="${v}" aria-pressed="${draft[q.key] === v}"${disabled ? " disabled" : ""}>${v === "yes" ? "Yes" : "No"}</button>`;
+    return `<div class="card q" id="q-${q.key}">
+      <h3><span class="n">${i + 1}</span>${esc(q.title)}</h3>
+      <p class="rule">${inline(q.text)}</p>${rules}
+      <div class="choice" role="group" aria-label="${esc(q.title)}">${btn("yes")}${btn("no")}</div>
+      <textarea id="why-${q.key}" data-why="${q.key}" rows="1" placeholder="Why (optional)"${disabled ? " disabled" : ""}>${esc(draft.why[q.key] || "")}</textarea>
+    </div>`;
+  }
+
+  function saveLine(item) {
+    const id = docId(item);
+    if (S.dbState === "missing") return { text: "Answers can't be saved in this view. Open the page on claude.ai, signed in.", err: true };
+    if (S.errors[id]) return { text: `Not saved (${S.errors[id]}). Tap an answer again to retry.`, err: true };
+    if (S.saving[id]) return { text: "Saving…", err: false };
+    if (S.savedAt[id]) return { text: `Saved at ${S.savedAt[id]}.`, err: false };
+    if (S.answers[id]) return { text: "Saved earlier.", err: false };
+    if (S.dbState === "slow") return { text: "Saved answers can't be reached yet. New taps will still try to save.", err: true };
+    return { text: "Your answers save as you tap.", err: false };
+  }
+
+  function renderSave() {
+    const el = $("saveLine");
+    const item = S.items[S.idx];
+    if (!el || !item) return;
+    const s = saveLine(item);
+    el.textContent = s.text;
+    el.className = "saved" + (s.err ? " err" : "");
+  }
+
+  function renderItem() {
+    const item = S.items[S.idx];
+    if (!item) return;
+    const total = S.meta.mode === "sample" ? "" : ` <small>of ${S.items.length}</small>`;
+    $("title").innerHTML = item.pos === "sample" ? "Sample conversation" : `Conversation ${esc(item.pos)}${total}`;
+    $("prevBtn").disabled = S.idx === 0;
+    $("nextBtn").disabled = S.idx === S.items.length - 1;
+    const draft = draftOf(item);
+    const disabled = S.dbState === "missing";
+    const parts = [];
+    if (item.pos === "sample") {
+      parts.push('<div class="notice">This is a practice chat so you can try the page. It is not one of your 20, and its answers are not labels. Your 20 conversations replace it once both runs finish.</div>');
+    }
+    parts.push(`<section><h2>What the customer wants</h2><div class="card"><ul class="instr">${item.instructions.map((t) => {
+      const i = t.indexOf(": ");
+      return i > 0 ? `<li><b>${esc(t.slice(0, i))}:</b> ${esc(t.slice(i + 2))}</li>` : `<li>${esc(t)}</li>`;
+    }).join("")}</ul></div></section>`);
+    parts.push(`<section><h2>The chat</h2><div class="chat">${item.chat.map(chatHtml).join("")}</div></section>`);
+    parts.push(`<section><h2>What changed in the database</h2><div class="card"><pre class="changes">${esc(item.changes.join("\n"))}</pre></div></section>`);
+    parts.push(`<section id="answers"><h2>Your answers</h2>${S.meta.questions.map((q, i) => questionHtml(q, i, draft, disabled)).join("")}
+      <div class="saved" id="saveLine" aria-live="polite"></div>
+      <div class="fingerprint">View ${esc(item.view)} &middot; rubric ${esc(S.meta.rubric_version)}</div></section>`);
+    $("main").innerHTML = parts.join("");
+    renderStrip();
+    renderStatus();
+    renderDock();
+    renderSave();
+    store.set("label-desk-pos", String(item.pos));
+  }
+
+  function refreshAnswers() {
+    // A new snapshot: refresh drafts that have no local edit in flight, then the state markers.
+    for (const item of S.items) {
+      const id = docId(item);
+      if (S.saving[id] || S.dirty[id]) continue;
+      const editing = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.why;
+      if (item === S.items[S.idx] && editing) continue;
+      delete S.drafts[id];
+    }
+    const item = S.items[S.idx];
+    if (item) {
+      const draft = draftOf(item);
+      document.querySelectorAll(".choice button").forEach((b) => {
+        b.setAttribute("aria-pressed", String(draft[b.dataset.q] === b.dataset.v));
+      });
+      document.querySelectorAll("textarea[data-why]").forEach((t) => {
+        if (t !== document.activeElement) t.value = draft.why[t.dataset.why] || "";
+      });
+    }
+    renderStrip();
+    renderStatus();
+    renderDock();
+    renderSave();
+  }
+
+  // ---- saving: one write at a time per conversation, only on a change ----
+  async function save(item) {
+    const id = docId(item);
+    if (!S.db) return;
+    if (S.saving[id]) { S.dirty[id] = true; return; }
+    S.saving[id] = true;
+    S.dirty[id] = false;
+    delete S.errors[id];
+    renderSave();
+    const d = draftOf(item);
+    const body = { pos: item.pos, view: item.view, rubric: S.meta.rubric_version, why: { ...d.why }, saved: new Date().toISOString() };
+    for (const k of KEYS) body[k] = d[k];
+    try {
+      await S.db.doc("labels/" + id).set(body);
+      S.savedAt[id] = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    } catch (e) {
+      S.errors[id] = (e && e.code) || "error";
+    }
+    S.saving[id] = false;
+    if (S.dirty[id]) { save(item); return; }
+    renderSave();
+    renderStrip();
+    renderStatus();
+    renderDock();
+  }
+
+  const timers = {};
+  function saveSoon(item, ms) {
+    const id = docId(item);
+    clearTimeout(timers[id]);
+    timers[id] = setTimeout(() => save(item), ms);
+  }
+
+  // ---- navigation ----
+  function go(i) {
+    if (i < 0 || i >= S.items.length || i === S.idx) return;
+    S.idx = i;
+    const item = S.items[i];
+    const hash = item.pos === "sample" ? "#sample" : "#c" + item.pos;
+    if (location.hash !== hash) history.replaceState(null, "", hash);
+    renderItem();
+    window.scrollTo({ top: 0 });
+  }
+  function fromHash() {
+    const m = location.hash.match(/^#c(\d+)$/);
+    if (m) return S.items.findIndex((it) => String(it.pos) === m[1]);
+    if (location.hash === "#sample") return S.items.findIndex((it) => it.pos === "sample");
+    return -1;
+  }
+  function nextOpen() {
+    const first = S.meta.first_batch || S.items.length;
+    const order = S.items.map((_, i) => (S.idx + 1 + i) % S.items.length);
+    const open = order.filter((i) => answeredCount(S.items[i]) < 3);
+    return open.find((i) => S.items[i].pos <= first) ?? open[0] ?? (S.idx + 1) % S.items.length;
+  }
+
+  document.addEventListener("click", (ev) => {
+    const t = ev.target.closest("button");
+    if (!t) return;
+    if (t.dataset.i) { go(Number(t.dataset.i)); return; }
+    if (t.dataset.q) {
+      const item = S.items[S.idx];
+      const d = draftOf(item);
+      if (d[t.dataset.q] === t.dataset.v) return;
+      d[t.dataset.q] = t.dataset.v;
+      t.parentElement.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b === t)));
+      renderStrip(); renderStatus(); renderDock();
+      save(item);
+    }
+  });
+  document.addEventListener("input", (ev) => {
+    const key = ev.target.dataset && ev.target.dataset.why;
+    if (!key) return;
+    const item = S.items[S.idx];
+    draftOf(item).why[key] = ev.target.value.slice(0, 500);
+    S.dirty[docId(item)] = true;
+    saveSoon(item, 800);
+  });
+  document.addEventListener("focusout", (ev) => {
+    if (ev.target.dataset && ev.target.dataset.why) {
+      const item = S.items[S.idx];
+      if (S.dirty[docId(item)]) { clearTimeout(timers[docId(item)]); save(item); }
+    }
+  });
+  $("prevBtn").addEventListener("click", () => go(S.idx - 1));
+  $("nextBtn").addEventListener("click", () => go(S.idx + 1));
+  $("dockBtn").addEventListener("click", () => {
+    const item = S.items[S.idx];
+    if (item && answeredCount(item) === 3 && S.items.length > 1) go(nextOpen());
+    else { const a = $("answers"); if (a) a.scrollIntoView({ block: "start" }); }
+  });
+  $("policyBtn").addEventListener("click", () => { $("policySheet").hidden = false; $("policyClose").focus(); });
+  $("policyClose").addEventListener("click", () => { $("policySheet").hidden = true; $("policyBtn").focus(); });
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") $("policySheet").hidden = true; });
+  window.addEventListener("hashchange", () => { const i = fromHash(); if (i >= 0) go(i); });
+
+  // ---- start ----
+  async function connect() {
+    let db = null;
+    try { db = window.claude && window.claude.use ? await window.claude.use("db") : null; } catch { db = null; }
+    if (!db) { S.dbState = "missing"; if (S.items.length) renderItem(); return; }
+    S.db = db;
+    const slow = setTimeout(() => { S.dbState = "slow"; refreshAnswers(); }, 10000);
+    db.collection("labels").onSnapshot((snap) => {
+      const next = {};
+      for (const d of snap.docs) if (d.exists) next[d.id] = d.data();
+      S.answers = next;
+      if (!snap.metadata.fromCache) { clearTimeout(slow); S.dbState = "ready"; }
+      if (S.items.length) refreshAnswers();
+    }, (err) => {
+      clearTimeout(slow);
+      S.dbState = "error";
+      const item = S.items[S.idx];
+      if (item) S.errors[docId(item)] = err.code;
+      renderSave();
+    });
+  }
+
+  async function load() {
+    try {
+      const [meta, items] = await Promise.all([
+        fetch("meta.json").then((r) => { if (!r.ok) throw new Error("meta"); return r.json(); }),
+        fetch("views.json").then((r) => { if (!r.ok) throw new Error("views"); return r.json(); }),
+      ]);
+      S.meta = meta;
+      S.items = items;
+      $("policyText").innerHTML = md(meta.policy);
+      let i = fromHash();
+      if (i < 0) { const last = store.get("label-desk-pos"); i = S.items.findIndex((it) => String(it.pos) === last); }
+      S.idx = i >= 0 ? i : 0;
+      renderItem();
+    } catch {
+      $("main").innerHTML = '<div class="notice err">The conversations could not be loaded. Reload the page to try again.</div>';
+    }
+  }
+
+  load();
+  connect();
+})();
+</script>
