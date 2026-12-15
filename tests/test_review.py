@@ -21,6 +21,7 @@ CRITICAL = json.dumps({"errors": [{"turn_idx": 5, "error_tags": ["hallucination"
                                    "user_message": "My zip is 12345.", "correct_behavior": "Say it is not known."}],
                        "summary": "The customer made up a zip code."})
 DAILY = "Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01abc` on tokens per day (TPD)"
+VERDICT_FIELDS = ("summary", "user_error", "critical_user_error", "has_errors", "errors")
 
 
 def _resp(text, model="openai/gpt-oss-120b"):
@@ -160,29 +161,49 @@ def test_a_daily_limit_stops_the_run_cleanly_and_says_to_run_again_later(practic
     assert "Stopped before Groq's daily limit" in out and "Run the same command again later" in out
 
 
-def test_load_fails_closed_when_a_conversation_has_no_review(practice):
+def _add(path, *lines):
+    with path.open("a") as f:
+        f.writelines(json.dumps(line) + "\n" for line in lines)
+
+
+def test_load_gives_each_conversation_a_verdict_a_reason_it_cannot_be_rated_or_nothing(practice):
+    """It no longer refuses a run because a conversation has no line yet: the scores wait only for the tagged
+    ones (DEVIATIONS.md, 2026-12-14)."""
     review.run("practice", complete=FakeModel(CLEAN, RateLimitError(DAILY)), sleep=lambda s: None, out_dir=practice)
-    with pytest.raises(SystemExit, match="1 of its 2 conversations have no review"):
-        review.load("practice", out_dir=practice)
-    # A review by another model, or a failed one, is no review.
+    clean = {"hindered": False, "helped": False}
+    assert review.load("practice", out_dir=practice) == {("31", 0): clean, ("50", 0): None}  # no line yet
     path = practice / "practice.jsonl"
     done = _rows(practice)[0]
-    verdict = ("summary", "user_error", "critical_user_error", "has_errors", "errors")
-    other_model = {**done, "task_id": "50", "review_model": "claude-opus-4-5"}
-    failed = {**{k: v for k, v in done.items() if k not in verdict}, "task_id": "50", "failed": True}
-    for line in (other_model, failed):
-        with path.open("a") as f:
-            f.write(json.dumps(line) + "\n")
-        with pytest.raises(SystemExit, match="1 of its 2 conversations have no review"):
-            review.load("practice", out_dir=practice)
-    # The failed one is asked again, and then every conversation has its verdict.
-    review.run("practice", complete=FakeModel(MINOR), sleep=lambda s: None, out_dir=practice)
-    assert review.load("practice", out_dir=practice) == {("31", 0): {"hindered": False, "helped": False}, ("50", 0): {"hindered": False, "helped": False}}
-    # Two reviews of one conversation that disagree are refused too.
-    with path.open("a") as f:
-        f.write(json.dumps({**done, "raw_reply": CRITICAL}) + "\n")
-    with pytest.raises(SystemExit, match="disagree"):
-        review.load("practice", out_dir=practice)
+    # A line made another way is no line: another model, version of this module, tau2 or prompt.
+    for other in ({"review_model": "claude-opus-4-5"}, {"review_version": review.REVIEW_VERSION + 1},
+                  {"tau2_commit": "0" * 40}, {"prompt_version": "0" * 12}):
+        _add(path, {**done, "task_id": "50", "raw_reply": CRITICAL, **other})
+    assert review.load("practice", out_dir=practice) == {("31", 0): clean, ("50", 0): None}
+    # A review with no valid answer after its tries: the reviewer cannot rate the conversation.
+    failed = {**{k: v for k, v in done.items() if k not in VERDICT_FIELDS}, "task_id": "50", "failed": True}
+    _add(path, failed)
+    assert review.load("practice", out_dir=practice) == {("31", 0): clean, ("50", 0): review.NO_ANSWER}
+    # Still refused: two readable reviews of one conversation that disagree, and a verdict beside a line saying
+    # the reviewer cannot rate it.
+    for n, extra in enumerate(({**done, "raw_reply": CRITICAL}, {**failed, "task_id": "31"})):
+        other_dir = practice.parent / f"review-{n}"
+        other_dir.mkdir()
+        (other_dir / "practice.jsonl").write_text(path.read_text())
+        _add(other_dir / "practice.jsonl", extra)
+        with pytest.raises(SystemExit, match="disagree"):
+            review.load("practice", out_dir=other_dir)
+
+
+def test_what_one_line_says_a_verdict_or_why_the_reviewer_cannot_rate_it():
+    hindered = {"hindered": True, "helped": False}
+    assert review.verdict({"raw_reply": CRITICAL}) == hindered
+    assert review.verdict({"raw_reply": CRITICAL, "failed": True, "tau2_rejected": True}) == hindered  # from the answer
+    assert review.verdict({"failed": True, "too_large": True, "prompt_tokens_estimate": 5_500}) == review.TOO_LARGE
+    # No valid answer after its tries: the last answer it kept is never read as a verdict.
+    assert review.verdict({"raw_reply": CRITICAL, "failed": True}) == review.NO_ANSWER
+    # A kept answer that cannot be read: never read as "not at fault".
+    for raw in (None, "", "no json here", "[1, 2]", json.dumps({"summary": "no errors list"})):
+        assert review.verdict({"raw_reply": raw}) == review.NO_ANSWER
 
 
 def test_tau2_cannot_read_a_critical_rating_so_the_verdict_comes_from_the_answer(practice):
@@ -204,15 +225,15 @@ def test_tau2_cannot_read_a_critical_rating_so_the_verdict_comes_from_the_answer
     assert review.load("practice", out_dir=practice) == {("31", 0): hindered, ("50", 0): {"hindered": False, "helped": False}}
     helped = CRITICAL.replace("critical_hindered", "critical_helped")
     assert review.fault({"raw_reply": helped}) == {"hindered": False, "helped": True}
-    # A review that keeps no readable answer is refused, never read as "not at fault".
-    path = practice / "practice.jsonl"
-    with path.open("a") as f:
-        f.write(json.dumps({**unread, "raw_reply": "no json here"}) + "\n")
-    with pytest.raises(SystemExit, match="keep no readable answer"):
+    # A kept answer that cannot be read is never read as "not at fault": the reviewer cannot rate it, and beside
+    # a readable review of the same conversation the two disagree (DEVIATIONS.md, 2026-12-14).
+    assert review.verdict({**unread, "raw_reply": "no json here"}) == review.NO_ANSWER
+    _add(practice / "practice.jsonl", {**unread, "raw_reply": "no json here"})
+    with pytest.raises(SystemExit, match="disagree"):
         review.load("practice", out_dir=practice)
 
 
-def test_an_invalid_answer_is_asked_for_again_and_three_fail_the_conversation(practice):
+def test_an_invalid_answer_is_asked_for_again_and_three_fail_the_conversation_for_good(practice):
     no_errors_list = json.dumps({"summary": "Fine."})  # tau2 would read this as no error at all
     unknown_severity = json.dumps({"errors": [{"turn_idx": 2, "severity": "critical", "reasoning": "r"}],
                                    "summary": "s"})  # tau2 would drop the severity and count it as no critical error
@@ -226,12 +247,15 @@ def test_an_invalid_answer_is_asked_for_again_and_three_fail_the_conversation(pr
     assert first["attempts"] == 2 and "last_error" not in first and first["critical_user_error"] is False
     assert second["failed"] is True and second["attempts"] == review.MAX_ATTEMPTS and "tau2_rejected" not in second
     assert "critical_user_error" not in second and "severity" in second["last_error"]
-    # A conversation with no valid answer is tried again on the next run.
-    again = review.run("practice", complete=FakeModel(CLEAN), sleep=lambda s: None, out_dir=practice)
-    assert again["skipped"] == 1 and again["reviewed"] == 1
+    # A conversation with no valid answer after its tries is final: it is not asked again, so the number of runs
+    # cannot decide a removal, and the reviewer cannot rate it (DEVIATIONS.md, 2026-12-14).
+    again = review.run("practice", complete=FakeModel(), sleep=lambda s: None, out_dir=practice)
+    assert again["skipped"] == 2 and again["reviewed"] == again["failed"] == 0 and len(_rows(practice)) == 2
+    clean = {"hindered": False, "helped": False}
+    assert review.load("practice", out_dir=practice) == {("31", 0): clean, ("50", 0): review.NO_ANSWER}
 
 
-def test_a_conversation_too_large_for_the_minute_cap_is_not_sent(practice, monkeypatch):
+def test_a_conversation_too_large_for_the_minute_cap_is_not_sent_and_gets_its_own_line(practice, monkeypatch):
     assert review.answer_tokens(3_430, 8_000) == review.ANSWER_TOKENS
     assert review.answer_tokens(5_000, 8_000) == 2_360  # a longer prompt gets a smaller answer allowance
     assert review.answer_tokens(5_400, 8_000) is None
@@ -240,8 +264,33 @@ def test_a_conversation_too_large_for_the_minute_cap_is_not_sent(practice, monke
     fake = FakeModel()
     stats = review.run("practice", complete=fake, sleep=lambda s: None, out_dir=practice)
     assert stats["too_large"] == 2 and fake.calls == [] and review.plan("practice")["too_large"] == 2
-    with pytest.raises(SystemExit, match="no review"):
-        review.load("practice", out_dir=practice)
+    # Each has its own line: the usual version fields, its prompt tokens and the time (DEVIATIONS.md, 2026-12-14).
+    rows = _rows(practice)
+    assert [r["task_id"] for r in rows] == list(TASKS)
+    for row in rows:
+        assert row["too_large"] is True and row["failed"] is True and row["utc"] and row["trial"] == 0
+        assert row["review_model"] == GROQ and row["review_version"] == review.REVIEW_VERSION
+        assert row["tau2_commit"] == runner.TAU2_PINNED and row["prompt_version"] == review.prompt_version()
+        tokens = row["prompt_tokens_estimate"]
+        assert tokens > 1_000 and review.answer_tokens(tokens, 4_000) is None
+        assert row["attempts"] == 0 and row["usage"] == [] and not {"raw_reply", *VERDICT_FIELDS} & set(row)
+    # It is not asked again, even once the cap would let it through, and the reviewer cannot rate it.
+    monkeypatch.setattr(review, "limits", lambda: real)
+    again = review.run("practice", complete=FakeModel(), sleep=lambda s: None, out_dir=practice)
+    assert again["skipped"] == 2 and again["too_large"] == 0 and len(_rows(practice)) == 2
+    assert review.load("practice", out_dir=practice) == {("31", 0): review.TOO_LARGE, ("50", 0): review.TOO_LARGE}
+
+
+def test_the_run_summary_says_what_is_final_and_how_load_reads_it(monkeypatch, capsys):
+    stats = {"reviewed": 3, "skipped": 1, "failed": 1, "tau2_rejected": 1, "too_large": 1, "stopped_for_daily_limit": 0}
+    monkeypatch.setattr(review, "run", lambda run_id: stats)
+    assert review.main(["practice"]) == 0
+    out = capsys.readouterr().out
+    assert "1 with no valid answer after 3 tries" in out and "1 too large for the minute cap" in out
+    assert "tried again" not in out and "Each has its line and is not asked again" in out
+    assert "A tagged one stays in the score as it is" in out
+    # tau2_rejected reviews: load reads the verdict from the kept answer, it does not refuse the run.
+    assert "reads its verdict from that answer" in out and "refuses" not in out
 
 
 @pytest.mark.parametrize("run_id", ["v1-baseline", "final"])

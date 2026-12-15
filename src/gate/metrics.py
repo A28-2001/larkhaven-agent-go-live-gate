@@ -18,9 +18,17 @@ How the numbers are computed:
 - Simulator tags (Aakash's, after the final run): a failed conversation is tagged if it shows any sign,
   a successful one if the customer gave the answer away or gave up early (DEVIATIONS.md, 2026-12-04).
   A tagged conversation leaves the gate score ("with removals") only if tau2's user-only reviewer also
-  finds the simulated customer at fault in it, and never if it has a false success or a critical
-  failure. For pass^2, a task with a removed trial is left out. Every tagged conversation counts toward
-  the 10% cap, whatever the reviewer says.
+  finds the simulated customer at fault in it, except a success tagged "gives up early", which leaves on
+  the tag alone (DEVIATIONS.md, 2026-12-14). Neither leaves if it has a false success or a critical
+  failure. A tagged conversation the reviewer cannot rate (too long for it, or no readable answer after
+  its tries) stays in the score as it is. For pass^2, a task with a removed trial is left out. Every
+  tagged conversation counts toward the 10% cap, whatever the reviewer says.
+- The final scores wait for the reviewer's line on every tagged conversation of the final run, and on no
+  other. Its own count (rated, could not rate, not reached yet, and how many it found at fault) is reported
+  beside the tags and decides nothing (PREREG.md section 4, "Secondary"; DEVIATIONS.md, 2026-12-14). So is
+  its count on v1-baseline's 40 conversations, beside Aakash's tags there, counted as the gate counts them
+  (baseline_tags). The scores never wait for that count, and if gate.review.load refuses the baseline's
+  lines, the refusal's text takes its place.
 - The sensitivity score leaves out the 7 tasks flagged at the `prereg` tag. Each exclusion applies only
   to its own score: tagged conversations leave n only in the score with removals, and flagged tasks
   only in the sensitivity score.
@@ -29,7 +37,8 @@ How the numbers are computed:
 - The rerun check computes the gate again, counting as a failure every conversation that
   attempts.jsonl shows with a failed attempt of a kind that comes from the conversation's own path
   (RERUN_KINDS). It binds: the decision is GO only if the rerun check also says GO (DEVIATIONS.md,
-  2026-12-04). Simulator tags keep the outcome they had before the rerun check.
+  2026-12-04). It removes exactly what the gate removes: simulator tags keep the outcome they had before
+  the rerun check.
 
 - The final run (`final`, below): Aakash's reviewed labels decide false success and the three critical
   failures (a false money claim, a write before the identity check, a write without the customer's yes).
@@ -39,7 +48,7 @@ How the numbers are computed:
 
 Practice runs give development numbers only. Usage:
     uv run python -m gate.metrics v1 [--checker]
-    uv run python -m gate.metrics final     # after the labels, the second look and tau2's reviewer
+    uv run python -m gate.metrics final     # after the labels, the second look and tau2's reviewer on the tagged ones
 """
 
 from __future__ import annotations
@@ -53,7 +62,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 import numpy as np
 from scipy import stats
@@ -91,21 +100,28 @@ class Conversation:
     critical: bool = False
     signs: frozenset[str] = field(default_factory=frozenset)  # Aakash's simulator tags
     rerun: bool = False  # attempts.jsonl: a failed attempt of a kind in RERUN_KINDS
-    # tau2's user-only reviewer found the simulated customer at fault. A tag removes a conversation only with
-    # it (DEVIATIONS.md, 2026-12-04). The final scoring step always sets it; practice runs have no tags.
+    # tau2's user-only reviewer found the simulated customer at fault the way the outcome needs: a customer
+    # error rated critical_hindered on a failure, critical_helped on a success (DEVIATIONS.md, 2026-12-04).
+    # False where it cannot rate the conversation. A tag removes a conversation only with it, except on a
+    # success tagged "gives up early" (DEVIATIONS.md, 2026-12-14). The final scoring step always sets it;
+    # practice runs have no tags.
     reviewer_fault: bool = True
 
     @property
     def tagged(self) -> bool:
         """Counts as simulator-caused: a failure with any sign, a success if the customer gave the answer away
-        or gave up early (DEVIATIONS.md, 2026-12-04)."""
+        or gave up early (DEVIATIONS.md, 2026-12-04). Every tagged conversation counts toward the 10% cap, and
+        the final scores wait for the reviewer's line on it (DEVIATIONS.md, 2026-12-14)."""
         return bool(self.signs & {"gives_away", "gives_up"}) if self.success else bool(self.signs)
 
     @property
     def removed(self) -> bool:
-        """Leaves the gate score: tagged, and the reviewer agrees. A false success or a critical failure is
-        never removed."""
-        return self.tagged and self.reviewer_fault and not (self.false_success or self.critical)
+        """Leaves the gate score: tagged, and the reviewer finds the customer at fault, or a success tagged
+        "gives up early", on the tag alone (DEVIATIONS.md, 2026-12-14). A success tagged only "gives away the
+        answer" still needs the reviewer. A false success or a critical failure is never removed."""
+        if not self.tagged or self.false_success or self.critical:
+            return False
+        return (self.success and "gives_up" in self.signs) or self.reviewer_fault
 
 
 def is_success(sim: dict[str, Any]) -> bool:
@@ -214,8 +230,10 @@ def false_success(convs: list[Conversation]) -> dict[str, Any]:
 # The gate
 
 
-def gate(convs: list[Conversation], flagged: Iterable[str] = FLAGGED_TASKS) -> dict[str, Any]:
-    """Every gate number and the decision, as PREREG.md sections 4 and 5 define them."""
+def gate(convs: list[Conversation], flagged: Iterable[str] = FLAGGED_TASKS,
+         review_count: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Every gate number and the decision, as PREREG.md sections 4 and 5 define them. `review_count`, the
+    reviewer's own count (reviewer_count), is reported beside the tags and decides nothing."""
     official = success_interval(task_counts(convs, removals=True))
     everything = success_interval(task_counts(convs))
     sensitivity = success_interval(task_counts(convs, drop_tasks=flagged))
@@ -252,6 +270,7 @@ def gate(convs: list[Conversation], flagged: Iterable[str] = FLAGGED_TASKS) -> d
         "false_success": fs,
         "critical": {"count": len(critical), "conversations": critical},
         "tagged": {"count": len(tagged), "removed": sum(c.removed for c in convs), "over_cap": over_cap},
+        **({} if review_count is None else {"reviewer": review_count}),  # reported only
         "checks": checks,
         "decision": "GO" if all(checks.values()) else "NO-GO",
         "reasons": reasons,
@@ -260,23 +279,28 @@ def gate(convs: list[Conversation], flagged: Iterable[str] = FLAGGED_TASKS) -> d
 
 def rerun_check(convs: list[Conversation], flagged: Iterable[str] = FLAGGED_TASKS) -> dict[str, Any]:
     """The gate again, counting every rerun conversation as a failure (PREREG.md section 4; DEVIATIONS.md,
-    2026-12-04). A tag keeps the outcome it had: a success turned into a failure here is tagged only for a
-    given-away answer, as before (phase 3 critique, m2)."""
+    2026-12-04). It removes exactly what the gate removes. A tag keeps the outcome it had: a success turned
+    into a failure here keeps only the signs that count on a success (phase 3 critique, m2), and it leaves
+    the score here if it leaves the gate, so a success tagged "gives up early" leaves on the tag alone here
+    too, rather than counting as a failure (DEVIATIONS.md, 2026-12-14)."""
     def strict(c: Conversation) -> Conversation:
         if not (c.rerun and c.success):
             return c
         signs = frozenset({"gives_away", "gives_up"}) & c.signs  # the signs that count on a success
+        # As a failure it is removed only with reviewer_fault, so that carries the gate's removal.
         return Conversation(c.task_id, c.trial, False, c.termination, c.false_success, c.critical, signs, c.rerun,
-                            c.reviewer_fault)
+                            c.removed)
 
     out = gate([strict(c) for c in convs], flagged)
     out["reruns"] = sum(c.rerun for c in convs)
     return out
 
 
-def binding_decision(convs: list[Conversation], flagged: Iterable[str] = FLAGGED_TASKS) -> dict[str, Any]:
-    """GO only if the gate and the rerun check both say GO (DEVIATIONS.md, 2026-12-04)."""
-    official, rerun = gate(convs, flagged), rerun_check(convs, flagged)
+def binding_decision(convs: list[Conversation], flagged: Iterable[str] = FLAGGED_TASKS,
+                     review_count: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """GO only if the gate and the rerun check both say GO (DEVIATIONS.md, 2026-12-04). `review_count` goes
+    beside the gate's tags only: it decides nothing."""
+    official, rerun = gate(convs, flagged, review_count), rerun_check(convs, flagged)
     decision = "GO" if official["decision"] == rerun["decision"] == "GO" else "NO-GO"
     return {"decision": decision, "gate": official, "rerun_check": rerun,
             "rerun_check_changed_it": official["decision"] != decision}
@@ -436,35 +460,83 @@ def seven_day_rule(rows: list[dict[str, Any]], since: Any) -> Optional[list[str]
 
 
 def assemble(sims: dict[tuple[str, int], dict[str, Any]], reviewed: dict[tuple[str, int], dict[str, bool]],
-             signs: dict[tuple[str, int], frozenset[str]], reviewer: dict[tuple[str, int], dict[str, bool]],
+             signs: dict[tuple[str, int], frozenset[str]], reviewer: dict[tuple[str, int], Any],
              reruns: set[tuple[str, int]], for_good: set[tuple[str, int]]) -> list[Conversation]:
     """The final run's conversations: tau2's database check for success, Aakash's reviewed labels for false
     success and the critical failures, his tags, and tau2's reviewer for removals. Fails closed: every
-    conversation needs a reviewed label and a reviewer verdict.
+    conversation needs a reviewed label, and every tagged one (Conversation.tagged, a gives-up success
+    included) a line from the reviewer. Until each has one, the score waits for the reviewer. An untagged
+    conversation needs nothing from it (DEVIATIONS.md, 2026-12-14).
 
-    The reviewer's verdict follows the outcome (DEVIATIONS.md, flagged tau2 issues, 2026-12-04): a failed
-    conversation is the customer's fault only if a customer error was rated critical_hindered, a successful
-    one only if one was rated critical_helped."""
-    out = []
+    `reviewer` is gate.review.load's: per conversation, a verdict, a reason the reviewer cannot rate it (a
+    string), or None for no line yet. The verdict follows the outcome (DEVIATIONS.md, flagged tau2 issues,
+    2026-12-04): a failed conversation is the customer's fault only if a customer error was rated
+    critical_hindered, a successful one only if one was rated critical_helped. A conversation the reviewer
+    cannot rate is not its fault, so a tagged one stays in the score as it is, unless it is a success tagged
+    "gives up early", which leaves on the tag alone (Conversation.removed)."""
+    out, waiting = [], []
     for key in sorted(sims, key=lambda k: (_task_order(k[0]), k[1])):
-        if key not in reviewed or key not in reviewer:
-            raise SystemExit(f"Refusing to score: task {key[0]} trial {key[1]} has no reviewed label or no reviewer "
-                             "verdict.")
-        sim, answers = sims[key], reviewed[key]
+        if key not in reviewed:
+            raise SystemExit(f"Refusing to score: task {key[0]} trial {key[1]} has no reviewed label.")
+        sim, answers, verdict = sims[key], reviewed[key], reviewer.get(key)
+        if verdict is not None and not isinstance(verdict, (dict, str)):
+            raise SystemExit(f"Refusing to score: the reviewer's entry for task {key[0]} trial {key[1]} is neither a "
+                             "verdict nor a reason it cannot rate it.")
         end = sim.get("termination_reason")
         success = is_success(sim) and key not in for_good
-        out.append(Conversation(key[0], key[1], success,
-                                str(end.get("value", end) if isinstance(end, dict) else end),
-                                false_success=answers["false_success_claim"],
-                                critical=any(answers[q] for q in CRITICAL_ANSWERS),
-                                signs=frozenset(signs.get(key, frozenset())), rerun=key in reruns,
-                                reviewer_fault=bool(reviewer[key]["helped" if success else "hindered"])))
+        fault = isinstance(verdict, dict) and bool(verdict["helped" if success else "hindered"])
+        c = Conversation(key[0], key[1], success, str(end.get("value", end) if isinstance(end, dict) else end),
+                         false_success=answers["false_success_claim"],
+                         critical=any(answers[q] for q in CRITICAL_ANSWERS),
+                         signs=frozenset(signs.get(key, frozenset())), rerun=key in reruns, reviewer_fault=fault)
+        if c.tagged and verdict is None:
+            waiting.append(f"task {key[0]} trial {key[1]}")
+        out.append(c)
+    if waiting:
+        raise SystemExit(f"Refusing to score: waiting for tau2's reviewer, which has no line yet on {len(waiting)} "
+                         f"tagged conversation(s): {', '.join(waiting)}. `python -m gate.review final` resumes it.")
     return out
+
+
+def reviewer_count(convs: list[Conversation], reviewer: dict[tuple[str, int], Any]) -> dict[str, Any]:
+    """tau2's reviewer's own count, reported beside the tags (PREREG.md section 4, "Secondary"; DEVIATIONS.md,
+    2026-12-14). It decides nothing. `reviewer` is gate.review.load's. Of the conversations it rated: the
+    failures with a customer error rated critical_hindered, and the successes with one rated critical_helped."""
+    entries = [(c, reviewer.get((c.task_id, c.trial))) for c in convs]
+    rated = [(c, v) for c, v in entries if isinstance(v, dict)]
+    why: dict[str, int] = {}
+    for _, v in entries:
+        if isinstance(v, str):
+            why[v] = why.get(v, 0) + 1
+    return {"conversations": len(convs), "rated": len(rated), "could_not_rate": sum(why.values()),
+            "could_not_rate_why": dict(sorted(why.items())), "not_reached": sum(v is None for _, v in entries),
+            "failures_rated_critical_hindered": sum(not c.success and bool(v["hindered"]) for c, v in rated),
+            "successes_rated_critical_helped": sum(c.success and bool(v["helped"]) for c, v in rated),
+            "note": "reported only: it decides nothing"}
+
+
+def baseline_tags(success: dict[tuple[str, int], bool], signs: dict[tuple[str, int], frozenset[str]],
+                  load: Callable[[], dict[tuple[str, int], Any]]) -> dict[str, Any]:
+    """v1-baseline's conversations: Aakash's tags, counted as the gate counts them (Conversation.tagged), and
+    beside them tau2's reviewer's own count, with the same fields as the final run's (PREREG.md section 4,
+    "Secondary": the reviewer runs on both sealed runs). `success` is the baseline's as `_decide` computes it
+    for the paired difference, and `load` gives gate.review.load's entries for the baseline. Reported only:
+    it decides nothing, and the scores never wait for it. If `load` refuses, the refusal's text takes the
+    count's place, with paths shown from the repo root so the file names no home folder."""
+    convs = [Conversation(k[0], k[1], ok, signs=frozenset(signs.get(k, frozenset()))) for k, ok in success.items()]
+    try:
+        count = reviewer_count(convs, load())
+    except SystemExit as e:  # a refusal. Any other error still stops the scoring.
+        count = {"conversations": len(convs), "refused": str(e).replace(f"{REPO_ROOT}/", ""),
+                 "note": "reported only: it decides nothing"}
+    return {"conversations": len(convs), "tagged": {"count": sum(c.tagged for c in convs)}, "reviewer": count}
 
 
 def checker_check(convs: list[Conversation], flags: dict[tuple[str, int], Optional[dict[str, bool]]]) -> dict[str, Any]:
     """The gate with the checker's flags in place of Aakash's labels (DEVIATIONS.md, 2026-12-04). Reported;
-    it decides nothing. Where the checker could not read a conversation, his label stays."""
+    it decides nothing. Where the checker could not read a conversation, Aakash's label stays. Removals follow
+    the gate's rules, so a success tagged "gives up early" leaves here too, unless the checker finds a false
+    success or a critical failure in it (DEVIATIONS.md, 2026-12-14)."""
     swapped = []
     for c in convs:
         f = flags.get((c.task_id, c.trial))
@@ -549,6 +621,12 @@ def _sims(run_dir: Path) -> dict[tuple[str, int], dict[str, Any]]:
     return out
 
 
+def _signs(first: dict[tuple[str, str, int], dict[str, Any]], run_id: str) -> dict[tuple[str, int], frozenset[str]]:
+    """Aakash's tags on one sealed run, from gate.final_labels.first_pass."""
+    return {(k[1], k[2]): frozenset(t["sign"] for t in e.get("tags") or []) for k, e in first.items()
+            if k[0] == run_id}
+
+
 def final(now: Any = None) -> dict[str, Any]:
     """The GO or NO-GO decision. Refuses, and never guesses, if anything it needs is missing or changed.
 
@@ -616,16 +694,18 @@ def _decide(now: Any = None) -> dict[str, Any]:
         raise SystemExit("Refusing to score: the checker's output does not cover the final run, or was not made "
                          "with the checker frozen at `v2`.")
     reviewed = {(k[1], k[2]): v for k, v in fl.reviewed().items() if k[0] == FINAL}
-    signs = {(k[1], k[2]): frozenset(t["sign"] for t in e.get("tags") or [])
-             for k, e in fl.first_pass().items() if k[0] == FINAL}
-    convs = assemble(sims, reviewed, signs, review.load(FINAL), _reruns(run_dir), _failed_for_good(run_dir))
-    decision = binding_decision(convs)
+    first = fl.first_pass()
+    signs = _signs(first, FINAL)
+    reviewer = review.load(FINAL)
+    convs = assemble(sims, reviewed, signs, reviewer, _reruns(run_dir), _failed_for_good(run_dir))
+    decision = binding_decision(convs, review_count=reviewer_count(convs, reviewer))
     if decision["decision"] != "GO":
         reasons += [f"gate: {r}" for r in decision["gate"]["reasons"]]
         reasons += [f"rerun check: {r}" for r in decision["rerun_check"]["reasons"] if decision["rerun_check_changed_it"]]
     base_dir = RUNS_DIR / BASELINE
     base_good = _failed_for_good(base_dir)
-    baseline = {k[0]: is_success(s) and k not in base_good for k, s in _sims(base_dir).items()}
+    base_success = {k: is_success(s) and k not in base_good for k, s in _sims(base_dir).items()}
+    baseline = {k[0]: ok for k, ok in base_success.items()}
     trials: dict[str, list[bool]] = {}
     for c in convs:
         trials.setdefault(c.task_id, []).append(c.success)
@@ -638,6 +718,8 @@ def _decide(now: Any = None) -> dict[str, Any]:
         "critical_by_kind": {q: sum(reviewed[(c.task_id, c.trial)][q] for c in convs) for q in CRITICAL_ANSWERS},
         "failed_for_good": len(_failed_for_good(run_dir)),
         "baseline_vs_final": paired_difference(baseline, trials),
+        # Reported only. The scores never wait for the reviewer on the baseline (PREREG.md section 4).
+        "baseline_tags": baseline_tags(base_success, _signs(first, BASELINE), lambda: review.load(BASELINE)),
         "kappa": kappa,
         "deadline": due.isoformat(),
     }

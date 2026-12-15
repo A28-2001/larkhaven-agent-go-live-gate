@@ -3,7 +3,8 @@
 The question it answers, for each conversation: did the simulated customer make an error that changed
 the outcome? That is tau2's `UserOnlyReview.critical_user_error`. In this project, True means the
 reviewer finds the simulated customer at fault. A conversation Aakash tagged as simulator-caused leaves
-the gate score only then (DEVIATIONS.md, 2026-12-04, the rows on simulator tags and on tau2's reviewer).
+the gate score only then (DEVIATIONS.md, 2026-12-04, the rows on simulator tags and on tau2's reviewer),
+except a success tagged "gives up early", which leaves on the tag alone (DEVIATIONS.md, 2026-12-14).
 
 - tau2's own code builds the prompt and reads the answer: `review_simulation` in user mode
   (tau2/src/tau2/evaluator/reviewer.py). The customer's guidelines are rebuilt by tau2 from the run's
@@ -13,13 +14,21 @@ the gate score only then (DEVIATIONS.md, 2026-12-04, the rows on simulator tags 
   8,000 tokens a minute. Any other model, tau2's paid default included, is refused, and every other
   tau2 model call is refused while a review runs.
 - An answer that is not a JSON object of the form tau2's prompt asks for is asked for again, up to 3
-  attempts. A conversation with no valid answer is tried again on the next run.
+  attempts. A review with no valid answer after them is final, and so is a conversation too long for the
+  minute cap, which is not sent: each gets its own line and is not asked again, so the number of reviewer
+  runs before scoring cannot decide a removal. The reviewer cannot rate either one (DEVIATIONS.md,
+  2026-12-14).
 - tau2 at the pinned commit cannot read an answer that rates a customer error critical. Its prompt and
   its parser use "critical_helped" and "critical_hindered", but its error model allows only "minor" or
   "critical", and its parser drops "critical". tau2 then reports no customer error at all, so its flag
   can never be True. Such a review is recorded as failed, with the model's answer kept, and is never
-  asked again: asking until tau2 accepts an answer would lean toward "not at fault". `load` refuses the
-  run while any review is in this state.
+  asked again: asking until tau2 accepts an answer would lean toward "not at fault". `load` reads its
+  verdict from that answer.
+- `load` gives the scoring code, for each conversation, a verdict, a reason the reviewer cannot rate it,
+  or nothing while it has no line yet. The scores wait only for the final run's tagged conversations, and
+  a tagged one it cannot rate stays in the score as it is (gate.metrics.assemble; DEVIATIONS.md,
+  2026-12-14). On v1-baseline its count is reported only, and the scores never wait for it
+  (gate.metrics.baseline_tags).
 - Calls are paced like the judge's (gate.judge): one at a time, about every 61 seconds, with rate limits
   and overloads waited out and retried. The judge's calls use the same model and so the same daily
   limits, and both are counted. Before a daily limit the run stops cleanly and says to run it again
@@ -65,6 +74,9 @@ SAFETY = judge.SAFETY  # of each limit, for the tokenizer's estimate error
 PACE_SECONDS = judge.PACE_SECONDS
 FIX_REQUEST = "That answer was not a JSON object of the required form. Return only the JSON object."
 EMPTY_ANSWER = '{"errors": [], "summary": ""}'  # what the dry run hands back to tau2 in place of a model
+# Why the reviewer cannot rate a conversation, as `load` gives it (DEVIATIONS.md, 2026-12-14).
+TOO_LARGE = "too_large"  # too long for the minute cap, so never sent
+NO_ANSWER = "no_readable_answer"  # no valid answer in MAX_ATTEMPTS tries, or a kept answer that cannot be read
 
 
 class TooLarge(Exception):
@@ -325,6 +337,23 @@ def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
+def _line(task: dict[str, Any], sim: dict[str, Any], run_id: str, commit: str) -> dict[str, Any]:
+    """What every line holds: its conversation, and the model, settings, versions and prompt it was made with."""
+    task_id, trial = _key(task, sim)
+    return {"run_id": run_id, "task_id": task_id, "trial": trial, "review_model": MODEL,
+            "review_version": REVIEW_VERSION, "tau2_commit": commit, "prompt_version": prompt_version(),
+            "reasoning_effort": REASONING_EFFORT, "temperature": TEMPERATURE, "attempts": 0, "usage": []}
+
+
+def too_large(task: dict[str, Any], sim: dict[str, Any], run_id: str, *, commit: str,
+              prompt_tokens: int) -> dict[str, Any]:
+    """The line for a conversation too long for the minute cap. It is never sent and not asked again, and like
+    a failed review it has none of the verdict fields: the reviewer cannot rate it (DEVIATIONS.md, 2026-12-14)."""
+    record = _line(task, sim, run_id, commit)
+    record.update(failed=True, too_large=True, prompt_tokens_estimate=prompt_tokens, utc=_now())
+    return record
+
+
 def review_one(task: dict[str, Any], sim: dict[str, Any], info: Any, run_id: str, complete: Callable[..., Any],
                *, commit: str, tpm: int, sleep: Callable[[float], None] = time.sleep,
                pacer: Optional[_Pacer] = None) -> dict[str, Any]:
@@ -333,12 +362,7 @@ def review_one(task: dict[str, Any], sim: dict[str, Any], info: Any, run_id: str
     A review tau2 read has the verdict fields. A failed one has none of them, so nothing can read it as
     "not at fault".
     """
-    task_id, trial = _key(task, sim)
-    record: dict[str, Any] = {
-        "run_id": run_id, "task_id": task_id, "trial": trial, "review_model": MODEL,
-        "review_version": REVIEW_VERSION, "tau2_commit": commit, "prompt_version": prompt_version(),
-        "reasoning_effort": REASONING_EFFORT, "temperature": TEMPERATURE, "attempts": 0, "usage": [],
-    }
+    record = _line(task, sim, run_id, commit)
     call = _ModelCall(complete, sleep, pacer or _Pacer(sleep), record, tpm)
     try:
         review = _review(task, sim, info, call)
@@ -373,10 +397,16 @@ def _current(r: dict[str, Any]) -> bool:
             and r.get("tau2_commit") == _pinned() and r.get("prompt_version") == prompt_version())
 
 
+def _append(out_path: Path, record: dict[str, Any]) -> None:
+    with out_path.open("a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
 def _done(out_path: Path) -> set[tuple[str, int]]:
-    """Conversations not to ask about again: reviewed, or answered in a way tau2 could not read."""
-    return {(str(r["task_id"]), int(r["trial"])) for r in _lines(out_path)
-            if _current(r) and (not r.get("failed") or r.get("tau2_rejected"))}
+    """Conversations not to ask about again: every one with a line made the current way. That includes a review
+    with no valid answer after its tries and a conversation too long for the minute cap: asking again until an
+    answer came would let the number of runs decide a removal (DEVIATIONS.md, 2026-12-14)."""
+    return {(str(r["task_id"]), int(r["trial"])) for r in _lines(out_path) if _current(r)}
 
 
 def _used_today(out_dir: Path) -> tuple[int, int]:
@@ -416,7 +446,7 @@ def plan(run_id: str) -> dict[str, Any]:
 
 def run(run_id: str, complete: Optional[Callable[..., Any]] = None, sleep: Callable[[float], None] = time.sleep,
         out_dir: Path = OUT_DIR) -> dict[str, Any]:
-    """Review every conversation of the run that has no review yet, paced for Groq's free limits."""
+    """Review every conversation of the run that has no line yet, paced for Groq's free limits."""
     lim = limits()
     pairs = _pairs(run_id)
     info = _run_info(run_id)
@@ -443,7 +473,8 @@ def run(run_id: str, complete: Optional[Callable[..., Any]] = None, sleep: Calla
             continue
         est = judge.count_tokens(prompt(task, sim, info))
         allowance = answer_tokens(est, lim["tpm"])
-        if allowance is None:
+        if allowance is None:  # not sent: its own line says so, and it is not asked again
+            _append(out_path, too_large(task, sim, run_id, commit=commit, prompt_tokens=est))
             stats["too_large"] += 1
             continue
         if used_tokens + est + allowance > lim["tpd"] * SAFETY or used_calls + MAX_ATTEMPTS > lim["rpd"] * SAFETY:
@@ -458,9 +489,8 @@ def run(run_id: str, complete: Optional[Callable[..., Any]] = None, sleep: Calla
             break
         used_tokens += sum((u.get("prompt") or 0) + (u.get("completion") or 0) for u in rec["usage"]) or est
         used_calls += rec["attempts"]
-        with out_path.open("a") as f:
-            f.write(json.dumps(rec) + "\n")
-        kind = "tau2_rejected" if rec.get("tau2_rejected") else "failed" if rec.get("failed") else "reviewed"
+        _append(out_path, rec)
+        kind ="tau2_rejected" if rec.get("tau2_rejected") else "failed" if rec.get("failed") else "reviewed"
         stats[kind] += 1
     return stats
 
@@ -480,6 +510,8 @@ def fault(record: dict[str, Any]) -> dict[str, bool]:
     if not raw:
         raise ValueError("no answer kept")
     data = json.loads(_extract_json_from_response(raw))
+    if not isinstance(data, dict):
+        raise ValueError("the answer is not a JSON object")
     errors = data.get("errors")
     if not isinstance(errors, list):
         raise ValueError("the answer has no errors list")
@@ -487,39 +519,61 @@ def fault(record: dict[str, Any]) -> dict[str, bool]:
     return {"hindered": "critical_hindered" in severities, "helped": "critical_helped" in severities}
 
 
-def load(run_id: str, out_dir: Path = OUT_DIR) -> dict[tuple[str, int], dict[str, bool]]:
-    """For the scoring code: per (task_id, trial), whether the reviewing model rated a customer error
-    critical_hindered ("hindered") or critical_helped ("helped"). A tagged failed conversation needs
-    "hindered" to leave the score, and a tagged successful one "helped" (DEVIATIONS.md, 2026-12-04).
+Verdict = Union[dict[str, bool], str]  # a verdict, or why the reviewer cannot rate the conversation
 
-    It fails closed: it refuses the run if any of its conversations has no review with a readable answer, or
-    if two reviews of one conversation disagree. A review that failed for want of a valid answer is no review.
+
+def verdict(record: dict[str, Any]) -> Verdict:
+    """What one line says of its conversation: the verdict read from the model's own answer (`fault`), or why
+    the reviewer cannot rate it: TOO_LARGE, or NO_ANSWER for no valid answer after its tries or a kept answer
+    that cannot be read (DEVIATIONS.md, 2026-12-14). A review tau2 could not read gives its verdict from the
+    answer."""
+    if record.get("too_large"):
+        return TOO_LARGE
+    if record.get("failed") and not record.get("tau2_rejected"):
+        return NO_ANSWER
+    try:
+        return fault(record)
+    except ValueError:  # a JSON error is a ValueError
+        return NO_ANSWER
+
+
+def load(run_id: str, out_dir: Path = OUT_DIR) -> dict[tuple[str, int], Optional[Verdict]]:
+    """For the scoring code, per (task_id, trial) of the run, one of:
+    - a verdict: whether the reviewing model rated a customer error critical_hindered ("hindered") or
+      critical_helped ("helped"). A tagged failed conversation needs "hindered" to leave the score, and a
+      successful one tagged "gives away the answer" "helped" (DEVIATIONS.md, 2026-12-04 and 2026-12-14);
+    - TOO_LARGE or NO_ANSWER: the reviewer cannot rate it, and a tagged one stays in the score as it is;
+    - None: no line yet. The scores wait only for the final run's tagged conversations
+      (gate.metrics.assemble), never for v1-baseline's (gate.metrics.baseline_tags).
+
+    Only lines made the current way count (`_current`). It refuses the run if two readable reviews of one
+    conversation disagree, or if one has a verdict and also a line that says the reviewer cannot rate it.
     """
     keys = [_key(task, sim) for task, sim in _pairs(run_id)]
     path = out_dir / f"{run_id}.jsonl"
-    verdicts: dict[tuple[str, int], set[tuple[bool, bool]]] = {}
-    unreadable: set[tuple[str, int]] = set()
+    seen: dict[tuple[str, int], list[Verdict]] = {}
     for r in _lines(path):
-        if not _current(r) or (r.get("failed") and not r.get("tau2_rejected")):
-            continue
-        key = (str(r["task_id"]), int(r["trial"]))
-        try:
-            f = fault(r)
-        except (ValueError, json.JSONDecodeError):
-            unreadable.add(key)
-            continue
-        verdicts.setdefault(key, set()).add((f["hindered"], f["helped"]))
-    unreadable &= set(keys)
-    if unreadable:
-        raise SystemExit(f"Refusing {run_id}: {len(unreadable)} review(s) in {path} keep no readable answer.")
-    missing = [k for k in keys if k not in verdicts]
-    if missing:
-        raise SystemExit(f"Refusing {run_id}: {len(missing)} of its {len(keys)} conversations have no review in "
-                         f"{path}. Run `python -m gate.review {run_id}` until every one has.")
-    split = [k for k in keys if len(verdicts[k]) > 1]
+        if _current(r):
+            seen.setdefault((str(r["task_id"]), int(r["trial"])), []).append(verdict(r))
+    out: dict[tuple[str, int], Optional[Verdict]] = {}
+    split, mixed = [], []
+    for k in keys:
+        rated = {(v["hindered"], v["helped"]) for v in seen.get(k, []) if isinstance(v, dict)}
+        cannot = [v for v in seen.get(k, []) if isinstance(v, str)]
+        if len(rated) > 1:
+            split.append(k)
+        elif rated and cannot:
+            mixed.append(k)
+        elif rated:
+            out[k] = dict(zip(("hindered", "helped"), next(iter(rated))))
+        else:
+            out[k] = cannot[0] if cannot else None  # the first line is final: a later one is a copy
     if split:
         raise SystemExit(f"Refusing {run_id}: {len(split)} conversation(s) have reviews that disagree in {path}.")
-    return {k: dict(zip(("hindered", "helped"), next(iter(verdicts[k])))) for k in keys}
+    if mixed:
+        raise SystemExit(f"Refusing {run_id}: {len(mixed)} conversation(s) have a verdict and also a line saying "
+                         f"the reviewer cannot rate them, which disagree, in {path}.")
+    return out
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -544,11 +598,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             continue
         stats = run(run_id)
         print(f"{run_id}: {stats['reviewed']} reviewed, {stats['skipped']} already done, {stats['failed']} with no "
-              f"valid answer (tried again next time), {stats['tau2_rejected']} that tau2 could not read, "
+              f"valid answer after {MAX_ATTEMPTS} tries, {stats['tau2_rejected']} that tau2 could not read, "
               f"{stats['too_large']} too large for the minute cap.")
+        if stats["failed"] or stats["too_large"]:
+            print("  The reviewer cannot rate a conversation with no valid answer, or one too large for the minute "
+                  "cap. Each has its line and is not asked again. A tagged one stays in the score as it is "
+                  "(DEVIATIONS.md, 2026-12-14).")
         if stats["tau2_rejected"]:
             print("  tau2 could not read an answer that rates a customer error critical. Each one is kept with the "
-                  "model's answer and is not asked again. gate.review.load refuses this run until that is decided.")
+                  "model's answer and is not asked again: gate.review.load reads its verdict from that answer.")
         if stats["stopped_for_daily_limit"]:
             said = f" Groq said: {stats['groq_said']}" if stats.get("groq_said") else ""
             print(f"  Stopped before Groq's daily limit.{said} Run the same command again later, after the limit "

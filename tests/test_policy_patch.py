@@ -724,6 +724,33 @@ def test_the_decision_19_row_lets_the_final_run_take_the_llm_patch_change(tmp_pa
         runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
 
 
+def test_the_decision_20_rows_are_ones_the_v1_to_v2_check_takes(tmp_path, monkeypatch):
+    """The two rows in DEVIATIONS.md for decision 20 (2026-12-14), as written: dated, approved by Aakash with a
+    date, and naming in backticks the files they change. None of those files is run code, so the check needs no
+    row for them, and with both rows added it still passes and reads them as new approved rows, in order."""
+    rows = runner.deviation_rows((runner.REPO_ROOT / "DEVIATIONS.md").read_text())
+    first = [r for r in rows if r.startswith("| 2026-12-14 | Which reviewer verdicts the scores wait for")]
+    second = [r for r in rows if r.startswith('| 2026-12-14 | When a successful conversation tagged "gives up early"')]
+    assert len(first) == len(second) == 1
+    new = first + second
+    assert all(runner.APPROVED_ROW.match(r) for r in new)
+    changed = ("src/gate/review.py", "src/gate/metrics.py", "docs/simulator_tagging.md")
+    assert all(f"`{rel}`" in new[0] for rel in changed)
+    assert all(f"`{rel}`" in new[1] for rel in changed[1:])
+    assert not set(changed) & set(runner.RUN_FILES)  # scoring code: the score checks it against `v2` itself
+    git = _repo(tmp_path, monkeypatch)
+    repo, spec, none = runner.REPO_ROOT, _final_spec(), tmp_path / "none.csv"
+    git("tag", "v1")
+    _v2_files(git, repo)
+    for rel in changed:
+        _commit(git, repo, rel, f"# {rel}, decision 20\n")
+    _commit(git, repo, "DEVIATIONS.md", deviations(*new))
+    git("tag", "v2")
+    assert runner.new_approved_deviations() == new
+    with pytest.raises(SystemExit, match="no finished sealed baseline"):  # past the v1 to v2 check
+        runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
+
+
 def test_an_old_deviation_row_edited_after_v1_is_refused(tmp_path, monkeypatch):
     """Rows are only ever added. An edited old row would otherwise read as a new one (DEVIATIONS.md, 2026-12-04)."""
     git = _repo(tmp_path, monkeypatch)

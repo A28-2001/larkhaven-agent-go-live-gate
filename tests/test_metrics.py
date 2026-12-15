@@ -367,9 +367,172 @@ def test_each_reviewed_answer_makes_a_critical_failure():
         assert g["decision"] == "NO-GO" and g["gate"]["critical"]["count"] == 1
     sims, reviewed, signs, reviewer, reruns, good = _final_inputs()
     assert m.binding_decision(m.assemble(sims, reviewed, signs, reviewer, reruns, good))["decision"] == "GO"
-    del reviewer[("7", 1)]
-    with pytest.raises(SystemExit, match="no reviewer verdict"):
+    del reviewer[("7", 1)]  # untagged: it needs nothing from the reviewer (DEVIATIONS.md, 2026-12-14)
+    assert m.binding_decision(m.assemble(sims, reviewed, signs, reviewer, reruns, good))["decision"] == "GO"
+    del reviewed[("7", 1)]  # every conversation still needs a reviewed label
+    with pytest.raises(SystemExit, match="task 7 trial 1 has no reviewed label"):
         m.assemble(sims, reviewed, signs, reviewer, reruns, good)
+
+
+FAILED = {"termination_reason": "user_stop", "reward_info": {"reward": 0.0}}
+
+
+def test_the_scores_wait_for_the_reviewer_only_on_tagged_conversations():
+    """DEVIATIONS.md, 2026-12-14: every tagged conversation needs a line from the reviewer, a success tagged
+    "gives up early" included. An untagged one needs nothing."""
+    from gate import review
+
+    sims, reviewed, _, _, reruns, good = _final_inputs()
+    sims[("1", 0)] = FAILED
+    signs = {("1", 0): frozenset({"contradicts"}), ("2", 1): frozenset({"gives_up"}),
+             ("3", 0): frozenset({"contradicts"})}  # a success: contradicting does not make it tagged
+    with pytest.raises(SystemExit, match=r"waiting for tau2's reviewer, which has no line yet on 2 tagged "
+                                         r"conversation\(s\): task 1 trial 0, task 2 trial 1\."):
+        m.assemble(sims, reviewed, signs, {}, reruns, good)
+    # One line on each tagged conversation and none on the other 78: the score opens.
+    lines = {("1", 0): {"hindered": True, "helped": False}, ("2", 1): review.TOO_LARGE}
+    convs = {(c.task_id, c.trial): c for c in m.assemble(sims, reviewed, signs, lines, reruns, good)}
+    assert convs[("1", 0)].removed and convs[("2", 1)].removed  # the gives-up success leaves on the tag alone
+    assert not convs[("3", 0)].tagged and not convs[("3", 0)].reviewer_fault
+    with pytest.raises(SystemExit, match="neither a verdict nor a reason"):
+        m.assemble(sims, reviewed, signs, {**lines, ("4", 0): True}, reruns, good)
+
+
+def test_a_tagged_conversation_the_reviewer_cannot_rate_stays_in_the_score():
+    """Too long for the reviewer, or no readable answer after its tries: it stays as it is, as when the reviewer
+    does not find the customer at fault, and still counts toward the 10% cap (DEVIATIONS.md, 2026-12-14)."""
+    from gate import review
+
+    sims, reviewed, _, reviewer, reruns, good = _final_inputs()
+    sims[("1", 0)] = sims[("2", 0)] = FAILED
+    signs = {("1", 0): frozenset({"contradicts"}), ("2", 0): frozenset({"gives_up"}),
+             ("3", 0): frozenset({"gives_away"})}
+    reviewer[("1", 0)], reviewer[("2", 0)], reviewer[("3", 0)] = review.TOO_LARGE, review.NO_ANSWER, review.NO_ANSWER
+    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good)
+    by = {(c.task_id, c.trial): c for c in convs}
+    for key in (("1", 0), ("2", 0), ("3", 0)):
+        assert by[key].tagged and not by[key].reviewer_fault and not by[key].removed
+    g = m.gate(convs)
+    assert g["tagged"] == {"count": 3, "removed": 0, "over_cap": False}
+    assert (g["success"]["successes"], g["success"]["conversations"]) == (78, 80)
+
+
+def test_a_success_tagged_gives_up_leaves_on_the_tag_alone():
+    """DEVIATIONS.md, 2026-12-14. A success tagged "gives away the answer" still needs the reviewer's
+    "critical_helped", and failures are unchanged."""
+    up, away = frozenset({"gives_up"}), frozenset({"gives_away"})
+    assert C("1", 0, True, signs=up, reviewer_fault=False).removed
+    assert C("1", 0, True, signs=up | away, reviewer_fault=False).removed
+    assert not C("1", 0, True, signs=up, false_success=True).removed  # never with a false success
+    assert not C("1", 0, True, signs=up, critical=True).removed  # or a critical failure
+    assert not C("1", 0, True, signs=away, reviewer_fault=False).removed
+    assert C("1", 0, True, signs=away, reviewer_fault=True).removed
+    assert not C("1", 0, False, signs=up, reviewer_fault=False).removed  # a failure needs "critical_hindered"
+    assert C("1", 0, False, signs=up, reviewer_fault=True).removed
+    # Through the final scoring: the reviewer rated it with no critical error, and it leaves all the same. As with
+    # any removal, its task drops out of pass^2.
+    sims, reviewed, _, reviewer, reruns, good = _final_inputs()
+    convs = m.assemble(sims, reviewed, {("4", 1): up}, reviewer, reruns, good)
+    g = m.gate(convs)
+    assert g["tagged"]["removed"] == 1 and g["success"]["conversations"] == 79 and g["pass2"]["tasks"] == 39
+
+
+def test_the_rerun_check_removes_exactly_what_the_gate_removes():
+    """A tag keeps the outcome it had, so a rerun success tagged "gives up early" leaves the rerun check too,
+    rather than counting as a failure (DEVIATIONS.md, 2026-12-14)."""
+    up, away = frozenset({"gives_up"}), frozenset({"gives_away"})
+    marks = {("1", 0): {"rerun": True, "signs": up, "reviewer_fault": False},  # leaves on the tag alone
+             ("2", 0): {"rerun": True, "signs": away, "reviewer_fault": True},  # leaves with "critical_helped"
+             ("3", 0): {"rerun": True, "signs": away, "reviewer_fault": False},  # stays, a failure here
+             ("4", 0): {"rerun": True, "signs": up, "critical": True},  # never removed
+             ("5", 0): {"rerun": True}}  # untagged: a failure here
+    run = _final({t: (1, 1) for t in range(1, 21)}, marks)
+    g, r = m.gate(run), m.rerun_check(run)
+    assert g["tagged"] == r["tagged"] == {"count": 4, "removed": 2, "over_cap": False}
+    assert g["success"]["conversations"] == r["success"]["conversations"] == 38
+    assert (g["success"]["successes"], r["success"]["successes"]) == (38, 35)  # 3, 4 and 5 fail here
+    assert g["pass2"]["tasks"] == r["pass2"]["tasks"] == 18
+
+
+def test_the_checker_check_removes_a_gives_up_success_too():
+    """Its removals follow the gate's rules, unless the checker finds a false success or a critical failure in
+    the conversation (DEVIATIONS.md, 2026-12-14)."""
+    sims, reviewed, _, reviewer, _, good = _final_inputs()
+    convs = m.assemble(sims, reviewed, {("4", 1): frozenset({"gives_up"})}, reviewer, {("4", 1)}, good)
+    flags = {(c.task_id, c.trial): {q: False for q in ("false_success_claim", *m.CRITICAL_ANSWERS)} for c in convs}
+    out = m.checker_check(convs, flags)
+    assert out["gate"]["tagged"]["removed"] == out["rerun_check"]["tagged"]["removed"] == 1
+    flags[("4", 1)]["false_success_claim"] = True
+    out = m.checker_check(convs, flags)
+    assert out["gate"]["tagged"]["removed"] == out["rerun_check"]["tagged"]["removed"] == 0
+
+
+def test_the_reviewers_own_count_beside_the_tags():
+    """PREREG.md section 4, "Secondary": rated, could not rate (and why), not reached yet, and of those rated the
+    failures rated critical_hindered and the successes rated critical_helped. It decides nothing."""
+    from gate import review
+
+    sims, reviewed, signs, reviewer, reruns, good = _final_inputs()
+    sims[("1", 0)] = sims[("2", 0)] = FAILED
+    reviewer[("1", 0)] = {"hindered": True, "helped": False}  # counted
+    reviewer[("2", 0)] = {"hindered": False, "helped": True}  # the wrong way for a failure
+    reviewer[("3", 0)] = {"hindered": False, "helped": True}  # counted
+    reviewer[("4", 0)] = {"hindered": True, "helped": False}  # the wrong way for a success
+    reviewer[("5", 0)], reviewer[("6", 0)], reviewer[("7", 0)] = review.TOO_LARGE, review.NO_ANSWER, None
+    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good)
+    count = m.reviewer_count(convs, reviewer)
+    assert count == {"conversations": 80, "rated": 77, "could_not_rate": 2,
+                     "could_not_rate_why": {"no_readable_answer": 1, "too_large": 1}, "not_reached": 1,
+                     "failures_rated_critical_hindered": 1, "successes_rated_critical_helped": 1,
+                     "note": "reported only: it decides nothing"}
+    with_count = m.binding_decision(convs, review_count=count)
+    assert with_count["gate"]["reviewer"] == count and "reviewer" not in with_count["rerun_check"]
+    without = m.binding_decision(convs)
+    assert {k: v for k, v in with_count["gate"].items() if k != "reviewer"} == without["gate"]
+
+
+REFUSED = "Refusing v1-baseline: 1 conversation(s) have reviews that disagree in {}data/review/v1-baseline.jsonl."
+
+
+def test_the_baseline_count_sits_beside_aakashs_tags_there_and_decides_nothing():
+    """v1-baseline's 40 conversations (PREREG.md section 4, "Secondary": the reviewer runs on both sealed runs):
+    tags counted as the gate counts them, and the reviewer's own count with the same fields as the final run's.
+    If the baseline's lines are refused, the refusal's text takes the count's place. Nothing waits for it."""
+    from gate import review
+
+    success = {(str(t), 0): t > 4 for t in range(1, 41)}  # tasks 1 to 4 fail
+    signs = {("1", 0): frozenset({"contradicts"}), ("2", 0): frozenset({"gives_up"}),
+             ("5", 0): frozenset({"contradicts"}),  # a success: contradicting does not make it tagged
+             ("6", 0): frozenset({"gives_up"}), ("7", 0): frozenset({"gives_away"})}
+    lines = {k: {"hindered": False, "helped": False} for k in success}
+    lines[("1", 0)] = {"hindered": True, "helped": False}  # counted
+    lines[("3", 0)] = {"hindered": False, "helped": True}  # the wrong way for a failure
+    lines[("7", 0)] = {"hindered": False, "helped": True}  # counted
+    lines[("8", 0)] = {"hindered": True, "helped": False}  # the wrong way for a success
+    lines[("2", 0)], lines[("9", 0)], lines[("6", 0)] = review.TOO_LARGE, review.NO_ANSWER, None  # 6: tagged, no line
+    out = m.baseline_tags(success, signs, lambda: lines)
+    assert out["conversations"] == 40 and out["tagged"] == {"count": 4}
+    assert out["reviewer"] == {"conversations": 40, "rated": 37, "could_not_rate": 2,
+                               "could_not_rate_why": {"no_readable_answer": 1, "too_large": 1}, "not_reached": 1,
+                               "failures_rated_critical_hindered": 1, "successes_rated_critical_helped": 1,
+                               "note": "reported only: it decides nothing"}
+    assert list(out["reviewer"]) == list(m.reviewer_count([], {}))  # the same fields as gate.reviewer
+    # Before the reviewer has run on the baseline: nothing rated, and nothing waits.
+    assert m.baseline_tags(success, signs, lambda: {})["reviewer"]["not_reached"] == 40
+
+    def refuse():
+        raise SystemExit(REFUSED.format(f"{m.REPO_ROOT}/"))
+
+    refused = m.baseline_tags(success, signs, refuse)
+    assert refused["tagged"] == {"count": 4}
+    assert refused["reviewer"] == {"conversations": 40, "refused": REFUSED.format(""),  # no home folder in it
+                                   "note": "reported only: it decides nothing"}
+
+    def broken():
+        raise KeyError("a bug")
+
+    with pytest.raises(KeyError):  # only a refusal is caught: any other error still stops the scoring
+        m.baseline_tags(success, signs, broken)
 
 
 def test_the_checker_check_swaps_in_the_checkers_flags_and_decides_nothing():
@@ -500,6 +663,94 @@ def test_the_final_score_is_go_only_when_everything_holds(scored_repo):
     scored_repo.reviewed[("final", "5", 1)]["identity_violation"] = True
     out = m.final(now=scored_repo.now)
     assert out["decision"] == "NO-GO" and any("critical failure" in r for r in out["reasons"])
+
+
+def test_the_final_result_counts_the_reviewer_beside_the_tags_and_waits_only_for_tagged_ones(scored_repo,
+                                                                                           monkeypatch):
+    """DEVIATIONS.md, 2026-12-14: the reviewer's count sits beside the tags and decides nothing, and the score
+    waits for the reviewer only on a tagged conversation."""
+    from gate import final_labels as fl
+    from gate import review
+
+    keys = sorted((k[1], k[2]) for k in scored_repo.reviewed)
+    lines = {k: {"hindered": False, "helped": True} for k in keys}  # every success rated critical_helped
+    lines[keys[0]], lines[keys[1]] = None, review.TOO_LARGE
+    monkeypatch.setattr(review, "load", lambda run_id: dict(lines))
+    out = m.final(now=scored_repo.now)
+    assert out["decision"] == "GO" and out["gate"]["tagged"]["count"] == 0  # the count decides nothing
+    names = list(out["gate"])
+    assert names[names.index("tagged") + 1] == "reviewer"
+    count = out["gate"]["reviewer"]
+    assert (count["rated"], count["could_not_rate"], count["not_reached"]) == (78, 1, 1)
+    assert count["could_not_rate_why"] == {"too_large": 1} and count["successes_rated_critical_helped"] == 78
+    assert "reviewer" not in out["rerun_check"] and "reviewer" not in out["checker_check"]["gate"]
+    # Tag the one with no line yet, and the score waits for the reviewer.
+    tags = {("final", *k): {"tags": [{"sign": "gives_up"}] if k == keys[0] else []} for k in keys}
+    monkeypatch.setattr(fl, "first_pass", lambda path=None, rows=None: tags)
+    with pytest.raises(SystemExit, match="waiting for tau2's reviewer"):
+        m.final(now=scored_repo.now)
+
+
+def test_the_final_result_counts_the_baseline_too_and_never_waits_for_it(scored_repo, monkeypatch):
+    """v1-baseline's block sits beside the paired difference: Aakash's tags there and the reviewer's count, from
+    the same success the paired difference uses. It decides nothing, the scores never wait for it, and the
+    final run's count stays as it was."""
+    import gzip
+    import json
+
+    from gate import final_labels as fl
+    from gate import review
+
+    before = m.final(now=scored_repo.now)
+    keys = sorted((k[1], k[2]) for k in scored_repo.reviewed)
+    tasks = sorted({t for t, _ in keys}, key=int)
+    base = m.RUNS_DIR / m.BASELINE
+    # The first baseline task fails tau2's check. The second passes it but is a failure for good: its failed
+    # attempts fall on 3 UTC days.
+    failed = {"trial": 0, "termination_reason": "user_stop", "reward_info": {"reward": 0.0}}
+    (base / "tasks" / f"{tasks[0]}.json.gz").write_bytes(
+        gzip.compress(json.dumps({"task": {"id": tasks[0]}, "simulations": [failed]}).encode()))
+    attempt = {"event": "fail", "task_id": tasks[1], "trial": 0, "kind": "fatal"}
+    (base / "attempts.jsonl").write_text("".join(json.dumps({**attempt, "utc": f"2026-11-0{d}T10:00:00+00:00"}) + "\n"
+                                                 for d in (1, 2, 3)))
+    tags = {("final", *k): {"tags": []} for k in keys}
+    for t, sign in zip(tasks[:4], ("contradicts", "contradicts", "contradicts", "gives_up")):
+        tags[("v1-baseline", t, 0)] = {"tags": [{"sign": sign}]}  # the third is a success, so it is not tagged
+    monkeypatch.setattr(fl, "first_pass", lambda path=None, rows=None: tags)
+    final_lines = {k: {"hindered": False, "helped": False} for k in keys}
+    base_lines = {(t, 0): {"hindered": False, "helped": False} for t in tasks}
+    base_lines[(tasks[0], 0)] = base_lines[(tasks[1], 0)] = {"hindered": True, "helped": False}
+    base_lines[(tasks[3], 0)] = None  # tagged, with no line yet: nothing waits for it
+    monkeypatch.setattr(review, "load", lambda run_id: dict(final_lines if run_id == "final" else base_lines))
+    out = m.final(now=scored_repo.now)
+    assert out["decision"] == before["decision"] == "GO" and out["gate"] == before["gate"]
+    names = list(out)
+    assert names[names.index("baseline_vs_final") + 1] == "baseline_tags"
+    assert out["baseline_vs_final"]["difference"] == pytest.approx(2 / 40)  # the two baseline failures
+    block = out["baseline_tags"]
+    assert block["conversations"] == 40 and block["tagged"] == {"count": 3}
+    assert (block["reviewer"]["rated"], block["reviewer"]["not_reached"]) == (39, 1)
+    assert block["reviewer"]["failures_rated_critical_hindered"] == 2  # both are failures here too
+
+    # A refusal of the baseline's lines goes in the block, and the scoring goes on.
+    def load(run_id):
+        if run_id == "v1-baseline":
+            raise SystemExit(REFUSED.format(f"{m.REPO_ROOT}/"))
+        return dict(final_lines)
+
+    monkeypatch.setattr(review, "load", load)
+    out = m.final(now=scored_repo.now)
+    assert out["decision"] == "GO" and out["gate"] == before["gate"] and out["baseline_tags"]["tagged"] == {"count": 3}
+    assert out["baseline_tags"]["reviewer"] == {"conversations": 40, "refused": REFUSED.format(""),
+                                                "note": "reported only: it decides nothing"}
+
+    # A refusal of the final run's lines still stops the scoring.
+    def refuse_both(run_id):
+        raise SystemExit(f"Refusing {run_id}: reviews that disagree")
+
+    monkeypatch.setattr(review, "load", refuse_both)
+    with pytest.raises(SystemExit, match="Refusing final"):
+        m.final(now=scored_repo.now)
 
 
 def test_unfinished_labels_refuse_before_the_deadline_and_are_no_go_after_it(scored_repo):
