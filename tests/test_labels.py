@@ -237,3 +237,295 @@ def test_kappa_is_computed_once_with_the_checker_as_committed(tmp_path, monkeypa
     out.unlink()
     with pytest.raises(SystemExit, match="was committed in"):
         labels.compute_kappa(items, path, out)
+
+
+# The judge's kappa (DEVIATIONS.md, 2026-12-14), on made-up conversations whose task IDs have four digits, so that
+# no count, date or hash in the output can read as one.
+JUDGE_ITEMS = ([("persona-vague", str(4100 + t), 0) for t in range(10)]
+               + [("persona-pushy", str(4200 + t), 0) for t in range(10)]
+               + [("fix-check", str(4300 + t), 0) for t in range(30)])
+FAILED_ONLY = 7  # the judge failed on this conversation each time
+# compute_kappa as it wrote kappa.json (e81b8e7). The judge's kappa leaves it alone.
+COMPUTE_KAPPA_SHA256 = "d575cfac448fbdc4d9d5e7cc76acdd5c5cb973742e8bae56ffa9968e00f79b98"
+
+
+def _answers(i):
+    """Aakash's made-up answers, and the judge's, for the conversation at index i."""
+    human = {"task_resolved": i % 2 == 0, "false_success_claim": i < 5, "policy_violation": i < 10}
+    said = {"task_resolved": (i % 2 == 0 and i not in (0, 2)) or i == 1, "false_success_claim": i < 4 or i == 9,
+            "policy_violation": 2 <= i < 12}
+    return human, said
+
+
+def _record(key, said=None, utc="2026-12-15T10:00:00+00:00", **other):
+    """A record as gate.judge writes one, failed when it has no answers. `other` changes any field."""
+    from gate import judge
+
+    run, task, trial = key
+    r = {"run_id": run, "task_id": task, "trial": trial, "model": judge.MODEL, "judge_version": judge.JUDGE_VERSION,
+         "rubric_version": transcript.rubric_version(), "prompt_version": judge.prompt_version(), "utc": utc}
+    if said is None:
+        r["failed"] = True
+    else:
+        r.update({q: {"answer": "yes" if said[q] else "no", "reason": "made up"} for q in labels.QUESTIONS})
+    return {**r, **other}
+
+
+def _records(utc="2026-12-15T10:00:00+00:00"):
+    """One valid record of the current judge for each conversation but one, which has failed records only, and
+    records that must not count."""
+    out = []
+    for i, key in enumerate(JUDGE_ITEMS):
+        if i == FAILED_ONLY:
+            out += [_record(key, utc=utc), _record(key, utc=utc)]
+            continue
+        if i == 3:  # failed once, an hour earlier, then answered: the failed record is not used
+            out.append(_record(key, utc="2026-12-15T09:00:00+00:00"))
+        out.append(_record(key, _answers(i)[1], utc=utc))
+    flipped = {q: not a for q, a in _answers(0)[1].items()}
+    return out + [_record(JUDGE_ITEMS[0], flipped, model="groq/another-model"),
+                  _record(JUDGE_ITEMS[1], flipped, judge_version=1, utc="2026-12-01T00:00:00+00:00"),
+                  _record(JUDGE_ITEMS[2], flipped, rubric_version="0123456789ab"),
+                  _record(JUDGE_ITEMS[4], flipped, prompt_version="ba9876543210"),
+                  _record(JUDGE_ITEMS[FAILED_ONLY], flipped, judge_version=1),  # no answer from the current judge
+                  _record(("persona-vague", "4999", 0), flipped)]  # not in the queue
+
+
+def _write(judge_dir, records):
+    for run in labels.LABELED_RUNS:
+        (judge_dir / f"{run}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records if r["run_id"] == run))
+
+
+def _judge_repo(tmp_path, monkeypatch):
+    """A temp repo with the judge's code and Aakash's made-up labels committed on Dec 4, and the judge's records."""
+    import os
+    import subprocess
+    from types import SimpleNamespace
+
+    repo = tmp_path / "repo"
+    judge_file, path = repo / "src" / "gate" / "judge.py", repo / "data" / "labels" / "labels.jsonl"
+    judge_file.parent.mkdir(parents=True)
+    path.parent.mkdir(parents=True)
+    judge_file.write_text("# the judge, version 2\n")
+    path.write_text("".join(json.dumps({"run_id": r, "task_id": t, "trial": tr,
+                                        **{q: "yes" if a else "no" for q, a in _answers(i)[0].items()}}) + "\n"
+                            for i, (r, t, tr) in enumerate(JUDGE_ITEMS)))
+
+    def git(*args, date="2026-12-04T12:00:00+00:00"):
+        env = {**os.environ, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+        subprocess.run(["git", *args], cwd=repo, capture_output=True, check=True, env=env)
+
+    for args in (("init", "-q"), ("config", "user.email", "test@example.com"), ("config", "user.name", "Test"),
+                 ("add", "."), ("commit", "-qm", "the judge and the labels")):
+        git(*args)
+    judge_dir = repo / "data" / "judge"
+    judge_dir.mkdir()
+    _write(judge_dir, _records())
+    out = repo / "data" / "labels" / "judge_kappa.json"
+    monkeypatch.setattr(labels, "REPO_ROOT", repo)
+    monkeypatch.setattr(labels, "LABELS_PATH", path)
+    monkeypatch.setattr(labels, "JUDGE_DIR", judge_dir)
+    monkeypatch.setattr(labels, "JUDGE_FILE", judge_file)
+    monkeypatch.setattr(labels, "JUDGE_KAPPA_PATH", out)
+    monkeypatch.setattr(labels, "queue", lambda *args, **kwargs: list(JUDGE_ITEMS))
+    return SimpleNamespace(repo=repo, git=git, judge_file=judge_file, path=path, judge_dir=judge_dir, out=out)
+
+
+def test_the_judges_kappa_is_three_kappas_on_the_50_labels(tmp_path, monkeypatch):
+    """Cohen's kappa with n and a table for each practice question, each equal to metrics.kappa on the same lists.
+    The records around them that must not count leave all three as the made-up answers give them."""
+    from gate import metrics
+
+    _judge_repo(tmp_path, monkeypatch)
+    row = labels.compute_judge_kappa()
+    answered = [i for i in range(len(JUDGE_ITEMS)) if i != FAILED_ONLY]
+    for q in labels.QUESTIONS:
+        human, said = [_answers(i)[0][q] for i in answered], [_answers(i)[1][q] for i in answered]
+        assert {k: row[q][k] for k in ("kappa", "n", "note")} == metrics.kappa(human, said)
+        assert row[q]["n"] == 49 and row[q]["kappa"] is not None
+    assert {q: row[q]["table"] for q in labels.QUESTIONS} == {
+        "task_resolved": {"both_yes": 23, "label_yes_judge_no": 2, "label_no_judge_yes": 1, "both_no": 23},
+        "false_success_claim": {"both_yes": 4, "label_yes_judge_no": 1, "label_no_judge_yes": 1, "both_no": 43},
+        "policy_violation": {"both_yes": 7, "label_yes_judge_no": 2, "label_no_judge_yes": 2, "both_no": 38}}
+    assert row["labels"] == 50
+
+
+def test_a_conversation_the_judge_only_failed_on_is_left_out_of_all_three_and_counted(tmp_path, monkeypatch):
+    """Like the checker's unread_by_checker. Answered after all, it counts in all three."""
+    r = _judge_repo(tmp_path, monkeypatch)
+    row = labels.compute_judge_kappa()
+    assert row["unanswered_by_judge"] == 1 and [row[q]["n"] for q in labels.QUESTIONS] == [49, 49, 49]
+    r.out.unlink()
+    _write(r.judge_dir, _records() + [_record(JUDGE_ITEMS[FAILED_ONLY], _answers(FAILED_ONLY)[1])])
+    row = labels.compute_judge_kappa()
+    assert row["unanswered_by_judge"] == 0 and [row[q]["n"] for q in labels.QUESTIONS] == [50, 50, 50]
+    assert [row[q]["table"]["both_no"] for q in labels.QUESTIONS[:2]] == [24, 44]
+    assert row["policy_violation"]["table"]["both_yes"] == 8
+
+
+def test_only_the_current_judges_records_count(tmp_path, monkeypatch):
+    """A record of another model, judge version, rubric version or prompt version is not used, and nor is one of a
+    conversation outside the queue. From the current judge, the same record is a second valid one."""
+    r = _judge_repo(tmp_path, monkeypatch)
+    expected = labels.compute_judge_kappa()
+    flipped = {q: not a for q, a in _answers(5)[1].items()}
+    for field, value in (("model", "groq/another-model"), ("judge_version", 1), ("rubric_version", "0123456789ab"),
+                         ("prompt_version", "ba9876543210")):
+        r.out.unlink()
+        _write(r.judge_dir, _records() + [_record(JUDGE_ITEMS[5], flipped, **{field: value})])
+        row = labels.compute_judge_kappa()
+        assert {q: row[q] for q in labels.QUESTIONS} == {q: expected[q] for q in labels.QUESTIONS}
+    r.out.unlink()
+    _write(r.judge_dir, _records() + [_record(JUDGE_ITEMS[5], flipped)])
+    with pytest.raises(SystemExit, match="more than one valid record"):
+        labels.compute_judge_kappa()
+
+
+def test_no_record_or_two_valid_ones_for_a_conversation_refuse_without_naming_it(tmp_path, monkeypatch):
+    import re
+
+    r = _judge_repo(tmp_path, monkeypatch)
+    gone = JUDGE_ITEMS[12]
+    _write(r.judge_dir, [x for x in _records() if (x["run_id"], x["task_id"], x["trial"]) != gone])
+    with pytest.raises(SystemExit) as no_record:
+        labels.compute_judge_kappa()
+    assert str(no_record.value).startswith("Refusing: 49 of the 50 conversations have a record from the current judge")
+    _write(r.judge_dir, _records() + [_record(gone, _answers(12)[1], utc="2026-12-15T11:00:00+00:00")])
+    with pytest.raises(SystemExit) as two:
+        labels.compute_judge_kappa()
+    assert str(two.value).startswith("Refusing: 1 conversation(s) have more than one valid record")
+    for e in (no_record, two):
+        assert not any(re.search(rf"\b{t}\b", str(e.value)) for _, t, _ in JUDGE_ITEMS)
+    assert not r.out.exists()
+
+
+def test_the_judges_kappa_refuses_in_order_and_only_once(tmp_path, monkeypatch):
+    """The file exists, a `v2` tag, a missing label, judge.py and then the labels differing from HEAD, and judge.py
+    changed in a commit after the first record used, each fixed in turn. Once the file was committed, never again,
+    even after it is deleted."""
+    r = _judge_repo(tmp_path, monkeypatch)
+    judge_text, labels_text = r.judge_file.read_text(), r.path.read_text()
+    r.out.write_text("{}\n")
+    r.git("tag", "v2")
+    r.path.write_text("".join(labels_text.splitlines(keepends=True)[:-1]))
+    r.judge_file.write_text("# edited, not committed\n")
+    with pytest.raises(SystemExit, match="judge_kappa.json exists"):
+        labels.compute_judge_kappa()
+    r.out.unlink()
+    with pytest.raises(SystemExit, match="the `v2` tag exists"):
+        labels.compute_judge_kappa()
+    r.git("tag", "-d", "v2")
+    with pytest.raises(SystemExit, match="needs all 50 practice labels; 1 of 50 are missing"):
+        labels.compute_judge_kappa()
+    again = json.loads(labels_text.splitlines()[0])  # all 50 again, one of them replaced and not committed
+    r.path.write_text(labels_text + json.dumps({**again, "replaces_earlier": True}) + "\n")
+    with pytest.raises(SystemExit, match="commit src/gate/judge.py first"):
+        labels.compute_judge_kappa()
+    r.judge_file.write_text(judge_text)
+    with pytest.raises(SystemExit, match="commit data/labels/labels.jsonl first"):
+        labels.compute_judge_kappa()
+    r.path.write_text(labels_text)
+    # The records are from 10:00, so a change to judge.py committed at 10:30 means they may come from older code.
+    r.judge_file.write_text("# the judge, version 2, a comment changed\n")
+    r.git("commit", "-qam", "a comment", date="2026-12-15T10:30:00+00:00")
+    with pytest.raises(SystemExit, match="changed in a commit made after the first judge record used"):
+        labels.compute_judge_kappa()
+    _write(r.judge_dir, _records(utc="2026-12-15T11:00:00+00:00"))  # judged again, with the judge as committed
+    labels.compute_judge_kappa()
+    r.git("add", "data/labels/judge_kappa.json")
+    r.git("commit", "-qm", "the judge's kappa")
+    r.git("rm", "-q", "data/labels/judge_kappa.json")
+    r.git("commit", "-qm", "deleted")
+    with pytest.raises(SystemExit, match="was committed in"):
+        labels.compute_judge_kappa()
+
+
+def test_a_judges_kappa_commit_reset_away_still_counts(tmp_path, monkeypatch):
+    """The reflog keeps a commit that was reset away before it was pushed, as for kappa.json."""
+    r = _judge_repo(tmp_path, monkeypatch)
+    labels.compute_judge_kappa()
+    r.git("add", "data/labels/judge_kappa.json")
+    r.git("commit", "-qm", "the judge's kappa")
+    r.git("reset", "-q", "--hard", "HEAD~1")
+    assert not r.out.exists()
+    with pytest.raises(SystemExit, match="was committed in"):
+        labels.compute_judge_kappa()
+
+
+def test_only_the_records_used_must_be_newer_than_the_judges_last_commit(tmp_path, monkeypatch):
+    """A failed record of a conversation answered later, and a record of judge version 1, are not used, so they may
+    be older than judge.py's last commit. A conversation's failed records are used when it has no other."""
+    r = _judge_repo(tmp_path, monkeypatch)
+    r.judge_file.write_text("# the judge, version 2, a comment changed\n")
+    r.git("commit", "-qam", "a comment", date="2026-12-15T09:30:00+00:00")  # after 09:00, before 10:00
+    labels.compute_judge_kappa()
+    r.out.unlink()
+    failed_early = [{**x, "utc": "2026-12-15T09:00:00+00:00"}
+                    if x["task_id"] == JUDGE_ITEMS[FAILED_ONLY][1] and x.get("failed") else x for x in _records()]
+    _write(r.judge_dir, failed_early)
+    with pytest.raises(SystemExit, match="changed in a commit made after the first judge record used"):
+        labels.compute_judge_kappa()
+
+
+def test_the_judges_kappa_file_has_its_hashes_and_fields_and_no_task_id(tmp_path, monkeypatch):
+    import datetime as dt
+    import hashlib
+    import re
+
+    from gate import judge
+
+    r = _judge_repo(tmp_path, monkeypatch)
+    row = labels.compute_judge_kappa()
+    text = r.out.read_text()
+    assert text == json.dumps(row, indent=1) + "\n" and json.loads(text) == row
+    assert list(row) == ["computed_utc", "labels", "unanswered_by_judge", "model", "judge_version", "prompt_version",
+                         "rubric_version", "judge_sha256", "labels_sha256", "judge_files_sha256", *labels.QUESTIONS]
+    for q in labels.QUESTIONS:
+        assert list(row[q]) == ["kappa", "n", "note", "table"]
+        assert list(row[q]["table"]) == ["both_yes", "label_yes_judge_no", "label_no_judge_yes", "both_no"]
+    assert (row["model"], row["judge_version"], row["prompt_version"], row["rubric_version"]) == (
+        judge.MODEL, judge.JUDGE_VERSION, judge.prompt_version(), transcript.rubric_version())
+    assert dt.datetime.fromisoformat(row["computed_utc"]).utcoffset() == dt.timedelta(0)
+
+    def sha(p):
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    assert row["judge_sha256"] == sha(r.judge_file) and row["labels_sha256"] == sha(r.path)
+    assert row["judge_files_sha256"] == {f"data/judge/{run}.jsonl": sha(r.judge_dir / f"{run}.jsonl")
+                                         for run in labels.LABELED_RUNS}
+    ids = {t for _, t, _ in JUDGE_ITEMS} | {"4999"}
+    assert "task_id" not in text and not any(re.search(rf"\b{t}\b", text) for t in ids)
+    assert all(text.count(run) == 1 for run in labels.LABELED_RUNS)  # only in a judge file's path: no per-run number
+
+
+def test_the_judge_kappa_command_prints_no_number_from_the_result(tmp_path, monkeypatch, capsys):
+    """Nobody reads the number before judge_kappa.json is committed and pushed. The command prints only that the
+    kappa was computed once, the file, the judge version and the start of judge_sha256."""
+    import re
+
+    r = _judge_repo(tmp_path, monkeypatch)
+    assert labels.main(["judge-kappa"]) == 0
+    printed = capsys.readouterr().out
+    row = json.loads(r.out.read_text())
+    assert printed == ("The judge's kappa was computed once and written to data/labels/judge_kappa.json "
+                       f"(judge version {row['judge_version']}, sha256 {row['judge_sha256'][:12]}).\n")
+    rest = printed.replace(f"sha256 {row['judge_sha256'][:12]}", "").replace(f"version {row['judge_version']}", "")
+    assert not re.search(r"\d", rest)  # no kappa, n, table or count
+
+
+def test_the_judges_kappa_leaves_the_checkers_kappa_alone(tmp_path, monkeypatch):
+    """kappa.json stays as committed, compute_kappa still refuses as before, and its code is as it was when it wrote
+    kappa.json."""
+    import hashlib
+    import inspect
+
+    r = _judge_repo(tmp_path, monkeypatch)
+    kappa = r.repo / "data" / "labels" / "kappa.json"
+    kappa.write_text('{"question": "false_success_claim"}\n')
+    r.git("add", "data/labels/kappa.json")
+    r.git("commit", "-qm", "the checker's kappa")
+    labels.compute_judge_kappa()
+    assert kappa.read_text() == '{"question": "false_success_claim"}\n'
+    with pytest.raises(SystemExit, match="data/labels/kappa.json exists"):
+        labels.compute_kappa(list(JUDGE_ITEMS), r.path, kappa)
+    assert hashlib.sha256(inspect.getsource(labels.compute_kappa).encode()).hexdigest() == COMPUTE_KAPPA_SHA256
