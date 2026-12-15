@@ -42,9 +42,11 @@ How the numbers are computed:
 
 - The final run (`final`, below): Aakash's reviewed labels decide false success and the three critical
   failures (a false money claim, a write before the identity check, a write without the customer's yes).
-  The checker's flags give a second gate, the checker check, which is reported and decides nothing. The
-  scoring refuses to run unless everything it needs exists and the code is as frozen at `v2`: the files in
-  FROZEN_AT_V2, and every gate module the scoring process loads.
+  The checker's flags give a second gate, the checker check, which is reported and decides nothing. Aakash's
+  blind first-pass labels give a third, the first-pass check, reported with the number of labels changed on
+  the second look. It decides nothing either (DEVIATIONS.md, 2026-12-14). The scoring refuses to run unless
+  everything it needs exists and the code is as frozen at `v2`: the files in FROZEN_AT_V2, and every gate
+  module the scoring process loads.
 
 Practice runs give development numbers only. Usage:
     uv run python -m gate.metrics v1 [--checker]
@@ -563,6 +565,36 @@ def checker_check(convs: list[Conversation], flags: dict[tuple[str, int], Option
     return out
 
 
+def first_pass_check(convs: list[Conversation], first: dict[tuple[str, int], dict[str, bool]]) -> dict[str, Any]:
+    """The gate on Aakash's blind first-pass answers in place of the reviewed ones (DEVIATIONS.md, 2026-12-14).
+    Reported; it decides nothing. Everything else is the gate's own: success, tags, the reviewer's verdicts,
+    reruns and failures for good, so where no label changed on the second look, it is the gate. Removals
+    follow the gate's rules, so a conversation with a false success or a critical failure in the first pass
+    stays in the score here. `first` holds each final-run conversation's first-pass answers, as True or False."""
+    swapped = []
+    for c in convs:
+        f = first[(c.task_id, c.trial)]
+        swapped.append(Conversation(c.task_id, c.trial, c.success, c.termination, f["false_success_claim"],
+                                    any(f[q] for q in CRITICAL_ANSWERS), c.signs, c.rerun, c.reviewer_fault))
+    return binding_decision(swapped)
+
+
+def labels_changed(first: dict[tuple[str, str, int], dict[str, Any]],
+                   looked: dict[tuple[tuple[str, str, int], str], dict[str, Any]]) -> dict[str, Any]:
+    """How many final-run labels Aakash changed on the second look, in all, and by question and direction
+    (DEVIATIONS.md, 2026-12-03 and 2026-12-14). A label changed if the latest second-look entry on that answer
+    differs from the first-pass entry itself, not from the copy of it in the second-look entry. Reported; it
+    decides nothing. `first` and `looked` are gate.final_labels.first_pass's and second_looks's."""
+    by_question = {q: {"yes_to_no": 0, "no_to_yes": 0} for q in ("false_success_claim", *CRITICAL_ANSWERS)}
+    for (key, q), entry in looked.items():
+        if key[0] != FINAL:
+            continue
+        was = first[key][q]
+        if entry["answer"] != was:
+            by_question[q]["yes_to_no" if was == "yes" else "no_to_yes"] += 1
+    return {"total": sum(n for d in by_question.values() for n in d.values()), "by_question": by_question}
+
+
 def _git_out(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True, check=False)
 
@@ -709,6 +741,7 @@ def _decide(now: Any = None) -> dict[str, Any]:
     reviewed = {(k[1], k[2]): v for k, v in fl.reviewed().items() if k[0] == FINAL}
     first = fl.first_pass()
     signs = _signs(first, FINAL)
+    blind = {(k[1], k[2]): {q: e[q] == "yes" for q in fl.QUESTIONS} for k, e in first.items() if k[0] == FINAL}
     reviewer = review.load(FINAL)
     convs = assemble(sims, reviewed, signs, reviewer, _reruns(run_dir), _failed_for_good(run_dir))
     decision = binding_decision(convs, review_count=reviewer_count(convs, reviewer))
@@ -728,6 +761,9 @@ def _decide(now: Any = None) -> dict[str, Any]:
         "gate": decision["gate"],
         "rerun_check": decision["rerun_check"],
         "checker_check": checker_check(convs, {k: r.get("flags") for k, r in checker.items()}),
+        # Reported only, like the checker check (DEVIATIONS.md, 2026-12-14).
+        "first_pass_check": first_pass_check(convs, blind),
+        "labels_changed": labels_changed(first, fl.second_looks()),
         "critical_by_kind": {q: sum(reviewed[(c.task_id, c.trial)][q] for c in convs) for q in CRITICAL_ANSWERS},
         "failed_for_good": len(_failed_for_good(run_dir)),
         "baseline_vs_final": paired_difference(baseline, trials),

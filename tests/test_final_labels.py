@@ -5,6 +5,7 @@ import datetime as dt
 import gzip
 import json
 import os
+import re
 import subprocess
 from types import SimpleNamespace
 
@@ -174,13 +175,15 @@ def test_a_first_pass_entry_checks_its_message_numbers_and_tags(repo):
 
 def _checker_output(repo, items, disagree=None, error=None):
     rows = []
+    commit = repo.git("rev-parse", "origin/main").strip()  # as run_checker records it
     for run, t, tr in items:
         if run != "final":
             continue
         flags = {q: False for q in fl.QUESTIONS}
         if (t, tr) == disagree:
             flags["false_money_claim"] = True
-        rows.append({"run_id": run, "task_id": t, "trial": tr, "flags": None if (t, tr) == error else flags,
+        rows.append({"run_id": run, "task_id": t, "trial": tr, "first_pass_commit": commit,
+                     "flags": None if (t, tr) == error else flags,
                      "error": "replay failed" if (t, tr) == error else None})
     repo.checker.parent.mkdir(parents=True, exist_ok=True)
     repo.checker.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -253,6 +256,150 @@ def test_the_reviewer_waits_for_every_second_look_committed_and_pushed(repo):
         fl.check_second_look_done(items, repo.labels, repo.checker)
     _commit_push(repo, repo.labels, repo.checker)
     fl.check_second_look_done(items, repo.labels, repo.checker)
+
+
+def _run_checker(repo, monkeypatch, disagree=None):
+    """`gate.final_labels checker` with the checker itself faked: it finds a false money claim in `disagree` only."""
+    from gate import said_vs_did
+
+    def check_run(run_id):
+        return [SimpleNamespace(run_id=run, task_id=t, trial=tr, checker_version=7, error=None, false_success=False,
+                                critical=[{"type": "false_money_claim"}] if (t, tr) == disagree else [], standing=[])
+                for run, t, tr in fl.queue() if run == run_id]
+
+    monkeypatch.setattr(said_vs_did, "check_run", check_run)
+    monkeypatch.setattr(fl, "checker_sha256", lambda: "c" * 64)
+    return fl.run_checker(repo.checker)
+
+
+def _no_task_id(message):
+    return not re.search(r"\b[59]\b", message)  # the made-up task IDs are 5 and 9
+
+
+def test_the_checker_records_the_pushed_commit_it_ran_after(repo, monkeypatch):
+    """Decision 23: every row of the checker's output names the origin/main commit it ran after, one for the whole
+    output. That is the commit the first pass was pushed in, not a later local one."""
+    _done(repo)
+    items = fl.queue()
+    _label_all(repo, items)
+    _commit_push(repo, repo.labels)
+    pushed = repo.git("rev-parse", "origin/main").strip()
+    (repo.root / "notes.md").write_text("x\n")
+    repo.git("add", "notes.md")
+    repo.git("commit", "-qm", "a local commit, not pushed")
+    rows = _run_checker(repo, monkeypatch)
+    assert len(rows) == 4 and {r["first_pass_commit"] for r in rows} == {pushed}
+    assert [json.loads(line)["first_pass_commit"] for line in repo.checker.read_text().splitlines()] == [pushed] * 4
+    assert repo.git("rev-parse", "HEAD").strip() != pushed
+
+
+def test_the_scores_refuse_a_second_look_where_the_first_pass_and_the_checker_agree(repo, monkeypatch):
+    """Decision 23, gap G2 (DEVIATIONS.md, 2026-12-04): a second look only on a disagreement. The label tool refuses
+    one anywhere else, and now the scores refuse one too, written by hand. The refusal gives a count only."""
+    _done(repo)
+    items = fl.queue()
+    _label_all(repo, items)
+    _commit_push(repo, repo.labels)
+    _run_checker(repo, monkeypatch, disagree=("9", 1))
+    fl.second_look(items.index(("final", "9", 1)) + 1, "false_money_claim", "no", "Your order has been cancelled.",
+                   "PREREG.md section 4", items, repo.labels, repo.checker)
+    _commit_push(repo, repo.labels, repo.checker)
+    fl.check_second_look_done(items, repo.labels, repo.checker)  # every second look is on a disagreement
+    fl.check_ready_for_review("final")
+    legal = fl.second_looks(repo.labels)[(("final", "9", 1), "false_money_claim")]
+    for run, t, tr, q in (("final", "5", 0, "false_success_claim"),  # the first pass and the checker agree
+                          ("final", "9", 1, "identity_violation"),  # the same conversation, another question
+                          ("v1-baseline", "9", 0, "false_money_claim"),  # no second look on the baseline
+                          ("final", "5", 1, "messages")):  # not one of the four questions
+        fl._append(repo.labels, {**legal, "run_id": run, "task_id": t, "trial": tr, "question": q})
+    _commit_push(repo, repo.labels)
+    refusal = (r"^Refusing: 4 second-look entries are not on a disagreement\. A second look is allowed only where "
+               r"the first pass and the checker disagree")
+    with pytest.raises(SystemExit, match=refusal) as refused:
+        fl.check_second_look_done(items, repo.labels, repo.checker)
+    assert _no_task_id(str(refused.value))
+    with pytest.raises(SystemExit, match=refusal):  # so tau2's reviewer waits too, and so does the score
+        fl.check_ready_for_review("final")
+
+
+def test_the_scores_refuse_a_first_pass_entry_made_after_the_checker_ran(repo, monkeypatch):
+    """Decision 23, gap G3 (DEVIATIONS.md, 2026-12-04): the scores compare the first pass, both sealed runs, with
+    the one pushed when the checker ran. A later first-pass entry, written by hand, would otherwise replace a blind
+    answer with no second look, or change a tag."""
+    _done(repo)
+    items = fl.queue()
+    x, b = ("final", "9", 1), ("v1-baseline", "5", 0)
+    for position, key in enumerate(items, start=1):
+        fl.record(position, _answers(false_success_claim="yes" if key == x else "no"), [2], [], items=items,
+                  path=repo.labels)
+    _commit_push(repo, repo.labels)
+    _run_checker(repo, monkeypatch)  # it finds no false success in x: one disagreement
+    assert fl.disagreements(items, repo.labels, repo.checker) == [(x, "false_success_claim")]
+    fl.second_look(items.index(x) + 1, "false_success_claim", "no", "Your order has been cancelled.",
+                   "PREREG.md section 4", items, repo.labels, repo.checker)
+    _commit_push(repo, repo.labels, repo.checker)
+    fl.check_second_look_done(items, repo.labels, repo.checker)  # the first pass is still the one pushed then
+    # By hand, after the checker ran: a baseline conversation gets a tag. The label tool refuses this, as the
+    # first pass is committed, and now the scores do too, though it is committed and pushed.
+    tag = {"sign": "gives_up", "message": 3, "quote": "Thanks, bye", "instruction": "no longer need it"}
+    fl._append(repo.labels, {**fl.first_pass(repo.labels)[b], "tags": [tag], "utc": "2026-12-12T00:00:00+00:00"})
+    _commit_push(repo, repo.labels)
+    with pytest.raises(SystemExit, match=r"^Refusing: 1 conversation\(s\) have a first-pass entry other than the "
+                                         r"one pushed when the checker ran\.") as refused:
+        fl.check_second_look_done(items, repo.labels, repo.checker)
+    assert _no_task_id(str(refused.value))
+    # The probe's case: a later first-pass entry clears x's blind false success.
+    fl._append(repo.labels, {**fl.first_pass(repo.labels)[x], "false_success_claim": "no",
+                             "utc": "2026-12-12T00:00:00+00:00"})
+    _commit_push(repo, repo.labels)
+    with pytest.raises(SystemExit, match=r"^Refusing: 2 conversation\(s\) have a first-pass entry other than"):
+        fl.check_ready_for_review("final")
+
+
+def test_the_scores_refuse_a_checker_output_without_one_first_pass_commit(repo, monkeypatch):
+    """Decision 23, gap G3: the checker's output, edited by hand and pushed, must name one commit in every row,
+    and the first pass there must be today's."""
+    _done(repo)
+    items = fl.queue()
+    _label_all(repo, items)
+    _commit_push(repo, repo.labels)
+    rows = _run_checker(repo, monkeypatch)
+    assert {r["first_pass_commit"] for r in rows} == {repo.git("rev-parse", "origin/main").strip()}
+    _commit_push(repo, repo.checker)
+    fl.check_second_look_done(items, repo.labels, repo.checker)  # as the checker wrote it
+    start = repo.git("rev-list", "--max-parents=0", "HEAD").strip()  # the first commit: no labels yet
+
+    def push_output(edit):
+        repo.checker.write_text("".join(json.dumps(edit(i, dict(r))) + "\n" for i, r in enumerate(rows)))
+        _commit_push(repo, repo.checker)
+
+    for edit, refusal in (
+            (lambda i, r: {k: v for k, v in r.items() if k != "first_pass_commit"},
+             "does not name the commit of the first pass it ran after"),
+            (lambda i, r: {**r, "first_pass_commit": "" if i == 2 else r["first_pass_commit"]},
+             "does not name the commit of the first pass it ran after"),
+            (lambda i, r: {**r, "first_pass_commit": start if i == 0 else r["first_pass_commit"]},
+             "names more than one first-pass commit"),
+            (lambda i, r: {**r, "first_pass_commit": start},
+             r"^Refusing: 6 conversation\(s\) have a first-pass entry other than the one pushed when the checker ran")):
+        push_output(edit)
+        with pytest.raises(SystemExit, match=refusal):
+            fl.check_second_look_done(items, repo.labels, repo.checker)
+    push_output(lambda i, r: r)
+    fl.check_second_look_done(items, repo.labels, repo.checker)
+
+
+def test_the_step_5_line_names_the_first_pass_check_and_neither_rubric_version_moves():
+    """Decision 23: one line in step 5 of docs/labeling.md, outside both question blocks, so the practice and the
+    final rubric versions stay as they were. The practice labels and kappa.json name the first."""
+    doc = transcript.RUBRIC_DOC.read_text().splitlines()
+    step5 = [line for line in doc if line.startswith("5. **The checker check:**")]
+    assert len(step5) == 1 and step5[0].endswith(
+        "**The first-pass check:** the gate is also computed on the blind first-pass labels alone, and the number "
+        "of labels changed on the second look is reported. If its decision differs, the memo leads with that too, "
+        "and it does not change the decision either.")
+    assert doc.index(step5[0]) > doc.index("<!-- /rubric-final -->") > doc.index("<!-- /rubric -->")
+    assert (transcript.rubric_version(), transcript.rubric_final_version()) == ("c552cc6c14f4", "3b518f0ce2cd")
 
 
 def test_the_deadline_is_the_end_of_the_14th_utc_day(repo):

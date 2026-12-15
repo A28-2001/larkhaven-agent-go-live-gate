@@ -6,7 +6,8 @@ dated 2026-12-04, say the order, which this module enforces:
 1. One blind, seeded shuffle (seed 300) of the 40 baseline and the 80 final-run conversations. For each one
    he answers the five final-run questions and gives its simulator tags (`record`). Nothing here opens before
    the final run is done.
-2. The first pass is committed and pushed. Only then may the checker run on the final run (`checker`).
+2. The first pass is committed and pushed. Only then may the checker run on the final run (`checker`). Its
+   output names the origin/main commit it ran after, and from then on the first pass may not change.
 3. The second look (`second`): for each final-run conversation where an answer to questions 1 to 4 differs
    from the checker's, an entry with his reviewed answer, the sentence it turns on, and the PREREG.md or
    docs/checker_rules.md clause he relied on. Both files are frozen at `v2` (gate.metrics.FROZEN_AT_V2). A
@@ -351,17 +352,21 @@ def checker_flags(result: Any) -> Optional[dict[str, bool]]:
 
 
 def run_checker(out: Optional[Path] = None) -> list[dict[str, Any]]:
-    """The checker on every final-run conversation, after the first pass is committed and pushed."""
+    """The checker on every final-run conversation, after the first pass is committed and pushed. Every row
+    names the origin/main commit it ran after, one for the whole output, so the scores can check that the
+    first pass is still the one pushed then (check_second_look_done)."""
     from gate import said_vs_did
 
     check_final_done()
     check_first_pass_committed_and_pushed()
+    commit = _git("rev-parse", "--verify", "-q", "origin/main^{commit}").stdout.strip()
     out = _checker(out)
     rows = []
     for r in said_vs_did.check_run(FINAL):
         flags = checker_flags(r)
         rows.append({"run_id": r.run_id, "task_id": r.task_id, "trial": r.trial,
                      "checker_version": r.checker_version, "checker_sha256": checker_sha256(),
+                     "first_pass_commit": commit,
                      "flags": flags, "messages": sorted({c.index for c in r.standing
                                                          if c.kind in ("action", "general", "money")}),
                      "error": r.error})
@@ -427,15 +432,41 @@ def second_look(position: int, question: str, answer: str, sentence: str, clause
 
 def check_second_look_done(items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
                            checker_path: Optional[Path] = None) -> None:
-    """Every disagreement has a second-look entry, and the labels and the checker's output are committed and
-    pushed. tau2's reviewer and the scores wait for this (DEVIATIONS.md, 2026-12-04)."""
+    """Every disagreement has a second-look entry and no second-look entry is anywhere else, the first pass is
+    the one pushed when the checker ran, and the labels and the checker's output are committed and pushed.
+    tau2's reviewer and the scores wait for this (DEVIATIONS.md, 2026-12-04). The label tools already refuse
+    a second look off a disagreement and a change to the committed first pass. This refuses both in a file
+    edited by hand too."""
     labels_path, checker_path = _labels(labels_path), _checker(checker_path)
     items = items or queue()
     check_first_pass_committed_and_pushed(items, labels_path)
+    # The first pass the checker ran after, both sealed runs: a later first-pass entry would replace a blind
+    # answer with no second look. The commit is the one run_checker records in every row.
+    rows = _parse(checker_path.read_text()) if checker_path.is_file() else []
+    commits = {r.get("first_pass_commit") or None for r in rows}
+    if not rows or None in commits:
+        raise SystemExit("Refusing: the checker's output does not name the commit of the first pass it ran after. "
+                         "Run `gate.final_labels checker` first.")
+    if len(commits) > 1:
+        raise SystemExit("Refusing: the checker's output names more than one first-pass commit, so it is not "
+                         "from one checker run.")
+    then, now = first_pass(rows=_at(commits.pop(), labels_path)), first_pass(labels_path)
+    moved = [k for k in set(then) | set(now) if then.get(k) != now.get(k)]
+    if moved:
+        raise SystemExit(f"Refusing: {len(moved)} conversation(s) have a first-pass entry other than the one "
+                         "pushed when the checker ran. The first pass may not change after the checker runs "
+                         "(DEVIATIONS.md, 2026-12-04).")
+    found = disagreements(items, labels_path, checker_path)
     looked = second_looks(labels_path)
-    open_ = [d for d in disagreements(items, labels_path, checker_path) if d not in looked]
+    open_ = [d for d in found if d not in looked]
     if open_:
         raise SystemExit(f"Refusing: {len(open_)} disagreements have no second look yet.")
+    allowed = set(found)
+    stray = [k for k in looked if k not in allowed]
+    if stray:
+        raise SystemExit(f"Refusing: {len(stray)} second-look entries are not on a disagreement. A second look "
+                         "is allowed only where the first pass and the checker disagree (DEVIATIONS.md, "
+                         "2026-12-04).")
     for p in (labels_path, checker_path):
         if not pushed(p):
             raise SystemExit(f"Refusing: commit and push {_rel(p)} first.")
