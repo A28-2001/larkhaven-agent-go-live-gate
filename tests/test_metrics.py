@@ -749,6 +749,15 @@ def _label_functions():
 REAL_LABELS = _label_functions()  # as gate.final_labels defines them, before scored_repo fakes them
 
 
+def _second_look_rules():
+    from gate import final_labels as fl
+
+    return fl.check_second_look_done
+
+
+REAL_SECOND_LOOK_DONE = _second_look_rules()  # likewise: in the scoring, scored_repo stands in for it
+
+
 @pytest.fixture
 def scored_repo(tmp_path, monkeypatch):
     """A temporary repo holding everything gate.metrics.final reads, with the label and reviewer steps faked."""
@@ -959,8 +968,8 @@ def test_the_scores_refuse_a_final_review_file_that_is_not_the_pushed_one(scored
                                                                          tmp_path_factory):
     """DEVIATIONS.md, 2026-12-15 (PL2): tau2's reviewer's output is committed and pushed before the scores open.
     The scores refuse the final run's review file on disk but not committed, committed but not pushed, changed
-    after the push, and on origin/main but no longer on disk. They refuse before they read it, past the label
-    deadline too, and the message names the file and the row, with no task ID or answer."""
+    after the push (to the same size too), and on origin/main but no longer on disk. They refuse before they read
+    it, past the label deadline too, and the message names the file and the row, with no task ID or answer."""
     import datetime as dt
 
     from gate import models, review
@@ -972,13 +981,17 @@ def test_the_scores_refuse_a_final_review_file_that_is_not_the_pushed_one(scored
     path.parent.mkdir(parents=True)
     path.write_text('{"line": 1}\n')
     late = dt.datetime(2026, 12, 24, 0, 0, 1, tzinfo=dt.timezone.utc)  # past the label deadline
-    for case in ("on disk, not committed", "committed, not pushed", "changed after the push",
-                 "on origin/main, not on disk"):
+    for case in ("on disk, not committed", "committed, not pushed", "changed after the push, to the same size",
+                 "changed after the push", "on origin/main, not on disk"):
         if case == "committed, not pushed":
             git("add", REVIEW_FILE)
             git("commit", "-qm", "the reviewer's output")
-        elif case == "changed after the push":
+        elif case == "changed after the push, to the same size":
             git("push", "-q", "origin", "HEAD:main")
+            path.write_text('{"line": 2}\n')  # other bytes, as many as were pushed, on as many lines
+            pushed = git("show", f"origin/main:{REVIEW_FILE}")
+            assert len(pushed) == path.stat().st_size and pushed != path.read_text()
+        elif case == "changed after the push":
             path.write_text('{"line": 1}\n{"line": 2}\n')
         elif case == "on origin/main, not on disk":
             path.unlink()
@@ -1058,10 +1071,12 @@ def test_the_labeling_doc_says_the_reviewers_output_is_pushed_and_no_fingerprint
 def test_the_final_result_reports_the_first_pass_check_and_the_labels_changed(scored_repo, monkeypatch, tmp_path):
     """DEVIATIONS.md, 2026-12-14 (decision 23): beside the checker check, the score reports the gate on Aakash's
     blind first-pass labels alone and how many labels the second look changed. Neither changes the decision. The
-    labels come from a labels file here, read the way the scoring reads it."""
+    labels come from a labels file here, read the way the scoring reads it, and each file is one the real
+    second-look rules take (check_second_look_done, with only its git steps stood in)."""
     import json
 
     from gate import final_labels as fl
+    from gate import transcript
 
     for name, f in REAL_LABELS.items():
         monkeypatch.setattr(fl, name, f)
@@ -1071,12 +1086,23 @@ def test_the_final_result_reports_the_first_pass_check_and_the_labels_changed(sc
     tasks = sorted({t for t, _ in keys}, key=int)
     x, y = keys[0], keys[2]  # two tasks
     results = fl.checker_results()
-    results[("final", *y)]["flags"]["false_money_claim"] = True  # the checker finds a false money claim in y
+    # The checker finds a false money claim in y, so a false success claim too: its money flag always comes with
+    # its question-1 flag (gate.said_vs_did).
+    results[("final", *y)]["flags"].update(false_success_claim=True, false_money_claim=True)
     monkeypatch.setattr(fl, "checker_results", lambda path=None: results)
+    # The real second-look rules' git steps, stood in: the labels file at the push and at the commit the checker
+    # ran after is the file as it is now, and the labels and the checker's output are pushed.
+    checker_out = tmp_path / "data" / "checker" / "final.jsonl"
+    checker_out.parent.mkdir(parents=True, exist_ok=True)
+    checker_out.write_text("".join(json.dumps({"run_id": k[0], "task_id": k[1], "trial": k[2], **r,
+                                               "first_pass_commit": "0" * 40}) + "\n" for k, r in results.items()))
+    monkeypatch.setattr(fl, "_at", lambda ref, path: fl.entries(path))
+    monkeypatch.setattr(fl, "pushed", lambda path: True)
+    items = fl.queue(m.REPO_ROOT / "configs" / "sealed.yaml")  # both sealed runs, from the manifest the scores read
 
     def first(run, key, **answers):
         return {"pass": "first", "run_id": run, "task_id": key[0], "trial": key[1], **BLIND, **answers, "tags": [],
-                "utc": "2026-12-11T00:00:00+00:00"}
+                "rubric_version": transcript.rubric_final_version(), "utc": "2026-12-11T00:00:00+00:00"}
 
     def second(key, question, answer):
         return {"pass": "second", "run_id": "final", "task_id": key[0], "trial": key[1], "question": question,
@@ -1085,11 +1111,13 @@ def test_the_final_result_reports_the_first_pass_check_and_the_labels_changed(sc
 
     def score(rows):
         labels.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        REAL_SECOND_LOOK_DONE(items, labels, checker_out)  # refuses unless the real second-look rules take the file
         return m.final(now=scored_repo.now)
 
     base = [first("v1-baseline", (t, 0)) for t in tasks]  # after the final run's, so it cannot stand in for them
-    # Aakash keeps the first pass's "no" on y: no label changed, so the first-pass check is the gate.
-    out = score([first("final", k) for k in keys] + base + [second(y, "false_money_claim", "no")])
+    # Aakash keeps y's first-pass "no" on both questions: no label changed, so the first-pass check is the gate.
+    out = score([first("final", k) for k in keys] + base
+                + [second(y, "false_success_claim", "no"), second(y, "false_money_claim", "no")])
     names = list(out)
     assert names[names.index("checker_check") + 1:names.index("checker_check") + 3] == ["first_pass_check",
                                                                                      "labels_changed"]
@@ -1101,7 +1129,7 @@ def test_the_final_result_reports_the_first_pass_check_and_the_labels_changed(sc
     # NO-GO to GO: the blind pass found a false success in x, and the second look cleared it (the latest look counts).
     out = score([first("final", k, false_success_claim="yes" if k == x else "no") for k in keys] + base
                 + [second(x, "false_success_claim", "yes"), second(x, "false_success_claim", "no"),
-                   second(y, "false_money_claim", "no")])
+                   second(y, "false_success_claim", "no"), second(y, "false_money_claim", "no")])
     assert out["decision"] == "GO" and out["reasons"] == []
     fp = out["first_pass_check"]
     assert fp["decision"] == "NO-GO" and fp["gate"]["false_success"]["tasks"] == [x[0]]
