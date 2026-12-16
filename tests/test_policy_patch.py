@@ -864,6 +864,110 @@ def test_the_money_line_row_is_one_the_v1_to_v2_check_takes(tmp_path, monkeypatc
         runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
 
 
+# The three rows after the money row (DEVIATIONS.md, 2026-12-15), byte for byte as Aakash approved them.
+PL2_ROW = (
+    "| 2026-12-15 | When tau2's reviewer runs (PREREG.md section 4; DEVIATIONS.md, 2026-12-04 and "
+    "2026-12-14; `docs/labeling.md`, `docs/simulator_tagging.md`, `src/gate/review.py`) | The 2026-12-04 row "
+    "on the order of the steps says \"tau2's reviewer runs last\", and so does a sentence in "
+    "`src/gate/review.py`. `docs/labeling.md` and `docs/simulator_tagging.md` run it after the second look "
+    "and before the scores open. | After the second look is committed and pushed, tau2's user-only reviewer "
+    "runs. Its output in `data/review/` is committed and pushed, and only then are the scores opened. This is "
+    "the order the two docs give, plus the push of the reviewer's output. The word \"last\" leaves the sentence "
+    "in `src/gate/review.py`. | Since 2026-12-14 the scores wait for the reviewer's verdicts on tagged "
+    "conversations, so it cannot run last. Its verdicts can take tagged conversations out of the score: in a "
+    "made-up example, 6 removals turned NO-GO into GO. Pushing them before the scores open means a later "
+    "rerun would show in git. Found in the end-of-phase-4 review (Dec 5, PL2). | Aakash, 2026-12-15 |")
+
+CS1_ROW = (
+    "| 2026-12-15 | How a change to a run file is tied to its row (PREREG.md section 3; DEVIATIONS.md, "
+    "2026-12-04 and 2026-12-14) | The final run refuses if a run file outside the agent's folder changed "
+    "between `v1` and `v2` and no row added in between names it in backticks. The check matches files, not "
+    "changes: once a row names a file, any later change to that file passes. | Each commit between `v1` and "
+    "`v2` that changes such a file adds, in the same commit, a row that names each of those files in "
+    "backticks, so `git log v1..v2` ties every change to its row. The check itself is unchanged. The one "
+    "change so far that its own row does not name is in `src/gate/runner.py`: the message it prints when a "
+    "Google account error stops the run (Dec 14). It belongs to that day's row on those errors. | Without "
+    "this, a second change to a file a row already names would pass the check unseen. Rows added since `v1` "
+    "already name three run files. Found in the end-of-phase-4 review (Dec 5, CS1). | Aakash, 2026-12-15 |")
+
+TEMPLATE_ROW = (
+    "| 2026-12-15 | The headline, business line and resume templates (SPEC.md sections 10 and 11; "
+    '`README.md`, `SPEC.md`) | Headline: "The agent resolved [X]% of 40 held-out tasks (95% CI [L-U]), with '
+    'false success claims in [Y] of the 40". Business line: "[N] in every 1,000 customers were told [action] '
+    'happened when it did not", with no upper bound. Resume bullet: the code checker "found false success '
+    'claims in [X]% of conversations", and the agent was "raising held-out task success from [A]% to [B]%". | '
+    'Headline: "[S] of [N] final-run chats succeeded", with the 95% range against the 65% floor, then pass^2 '
+    'against 60%, false "done" claims by task, and critical failures, each against its limit of 0, in the '
+    "same words in `README.md` and `SPEC.md`. The business line always gives its 95% upper bound. The resume "
+    "bullet credits Aakash's blind labels, with the checker as a second opinion, and gives the change from "
+    "the v1 baseline with its 95% range. | The old headline called a share of 80 chats a share of 40 tasks, "
+    "left out pass^2 and critical failures, and used \"resolved\", already a label question's name. With none "
+    "in 80 chats the 95% upper bound is about 46 in 1,000, so a bare zero would overstate. Aakash's labels "
+    "decide false success since Dec 3. The new words went in on Dec 8 (commit 5ae6763), but this row, drafted "
+    "on Dec 5, was never added. Found in the end-of-phase-4 review (Dec 5, C2 and C3). | Aakash, 2026-12-15 |")
+
+
+def test_the_three_rows_after_the_money_row_are_ones_the_v1_to_v2_check_takes(tmp_path, monkeypatch):
+    """The three rows in DEVIATIONS.md for when tau2's reviewer runs (PL2), how a change to a run file is tied to its
+    row (CS1), and the headline, business line and resume templates (2026-12-15), as written: dated, approved by
+    Aakash with a date, and each on the line right after the one before it, from the money row on. The edits that
+    come with them, to src/gate/review.py and src/gate/final_labels.py, change no run file. The one run file the
+    rows name, `src/gate/runner.py`, rows dated 2026-12-04 already name, and those came after `v1` too (tagged
+    Nov 30), so the per-file check takes nothing it did not take before. With all nine rows added it still passes
+    and reads them as new approved rows, in order."""
+    text = (runner.REPO_ROOT / "DEVIATIONS.md").read_text()
+    rows = runner.deviation_rows(text)
+    d20 = [r for r in rows if r.startswith(("| 2026-12-14 | Which reviewer verdicts the scores wait for",
+                                            '| 2026-12-14 | When a successful conversation tagged "gives up early"'))]
+    d21 = [r for r in rows if r.startswith("| 2026-12-14 | Which ledger rows count toward the 7-day rule")]
+    d22 = [r for r in rows if r.startswith("| 2026-12-14 | The judge's agreement with the 50 practice labels")]
+    d23 = [r for r in rows if r.startswith("| 2026-12-14 | What the final score reports about the second look")]
+    money = [r for r in rows if r.startswith("| 2026-12-15 | Where a false money claim counts on the final-run form")]
+    six = d20 + d21 + d22 + d23 + money
+    three = [r for start in ("| 2026-12-15 | When tau2's reviewer runs (",
+                             "| 2026-12-15 | How a change to a run file is tied to its row (",
+                             "| 2026-12-15 | The headline, business line and resume templates (")
+             for r in rows if r.startswith(start)]
+    assert len(six) == 6 and three == [PL2_ROW, CS1_ROW, TEMPLATE_ROW]
+    assert all(rows.count(r) == 1 for r in three)
+    at = rows.index(money[0])
+    assert [rows.index(r) for r in three] == [at + 1, at + 2, at + 3]
+    lines = text.splitlines()  # in the file too, with no line between them
+    assert lines[lines.index(money[0]) + 1:lines.index(money[0]) + 4] == three
+    assert all(runner.APPROVED_ROW.match(r) and r.endswith("| Aakash, 2026-12-15 |") for r in three)
+    changed = ("src/gate/review.py", "src/gate/final_labels.py")
+    assert not set(changed) & set(runner.RUN_FILES)
+
+    def named(new_rows):  # the run files whose change the per-file check takes, given these new rows
+        return {p for p in runner.RUN_FILES if any(f"`{p}`" in r for r in new_rows)}
+
+    dec4 = [r for r in rows if r.startswith("| 2026-12-04 |") and runner.APPROVED_ROW.match(r)]
+    assert named(three) == {"src/gate/runner.py"} and "src/gate/runner.py" in named(dec4)
+    assert named(dec4 + six + three) == named(dec4 + six)
+    git = _repo(tmp_path, monkeypatch)
+    repo, spec, none = runner.REPO_ROOT, _final_spec(), tmp_path / "none.csv"
+    git("tag", "v1")
+    _v2_files(git, repo)
+    for rel in changed:
+        _commit(git, repo, rel, f"# {rel}, the word last leaves\n")
+    _commit(git, repo, "DEVIATIONS.md", deviations(*six, *three))
+    git("tag", "v2")
+    assert runner.new_approved_deviations() == six + three
+    with pytest.raises(SystemExit, match="no finished sealed baseline"):  # past the v1 to v2 check
+        runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
+    # A change to src/gate/runner.py: refused with the six rows alone, and taken by the rows dated 2026-12-04 with the
+    # three rows or without them.
+    _commit(git, repo, "src/gate/runner.py", "# a runner change\n")
+    for new_rows, outcome in ((six, "added between `v1` and `v2`: src/gate/runner.py"),
+                              (dec4 + six, "no finished sealed baseline"),
+                              (dec4 + six + three, "no finished sealed baseline")):
+        _commit(git, repo, "DEVIATIONS.md", deviations(*new_rows))
+        git("tag", "-f", "v2")
+        assert runner.new_approved_deviations() == new_rows
+        with pytest.raises(SystemExit, match=outcome):
+            runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
+
+
 def test_an_old_deviation_row_edited_after_v1_is_refused(tmp_path, monkeypatch):
     """Rows are only ever added. An edited old row would otherwise read as a new one (DEVIATIONS.md, 2026-12-04)."""
     git = _repo(tmp_path, monkeypatch)

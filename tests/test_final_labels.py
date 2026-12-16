@@ -464,7 +464,8 @@ def test_the_money_line_row_is_approved_names_the_form_and_follows_the_decision_
     assert len(d23) == 1 and rows.index(MONEY_ROW) == rows.index(d23[0]) + 1
     lines = text.splitlines()
     at = lines.index(MONEY_ROW)
-    assert lines[at - 1] == d23[0] and lines[at + 1:at + 3] == ["", "## Flagged tau2 issues (not changed)"]
+    end = next(i for i in range(at, len(lines)) if not lines[i].startswith("|"))  # later rows come between
+    assert lines[at - 1] == d23[0] and lines[end:end + 2] == ["", "## Flagged tau2 issues (not changed)"]
 
 
 def test_the_final_run_view_shows_the_money_line_as_question_1s_last_bullet(repo):

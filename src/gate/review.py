@@ -34,7 +34,7 @@ except a success tagged "gives up early", which leaves on the tag alone (DEVIATI
   limits, and both are counted. Before a daily limit the run stops cleanly and says to run it again
   later. It resumes where it stopped: one line per conversation in data/review/<run_id>.jsonl.
 - Conversations are read through gate.said_vs_did.conversations, which refuses sealed runs, labeled runs
-  not fully labeled, and runs it does not name. For the two sealed runs, tau2's reviewer runs last,
+  not fully labeled, and runs it does not name. For the two sealed runs, tau2's reviewer runs
   after the final-run labels and the second look are committed (DEVIATIONS.md, 2026-12-04):
   gate.final_labels.check_ready_for_review is asked before anything of the run is read.
 

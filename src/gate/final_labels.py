@@ -506,7 +506,7 @@ def check_second_look_done(items: Optional[list[tuple[str, str, int]]] = None, l
 
 
 def check_ready_for_review(run_id: str) -> None:
-    """gate.review calls this before it reads a sealed run: tau2's reviewer runs last."""
+    """gate.review calls this before it reads a sealed run: tau2's reviewer runs after the second look is pushed."""
     if run_id not in SEALED_RUNS:
         raise SystemExit(f"{run_id} is not a sealed run.")
     check_final_done()

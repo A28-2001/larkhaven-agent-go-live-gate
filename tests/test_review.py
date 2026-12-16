@@ -322,6 +322,25 @@ def test_the_sealed_runs_ask_check_ready_for_review_before_reading_anything(run_
     assert order == [("check", run_id), ("conversations", run_id), ("run_info", run_id)]
 
 
+def test_no_file_under_src_gate_says_the_reviewer_runs_last():
+    """DEVIATIONS.md, 2026-12-15 (PL2): tau2's reviewer runs after the second look is committed and pushed, and the
+    scores wait for its verdicts, so it does not run last. The word "last" left the sentence in gate.review's
+    docstring and gate.final_labels.check_ready_for_review's. Lines are joined, so a sentence split over two lines
+    counts too."""
+    from gate import final_labels
+
+    gate_dir = models.REPO_ROOT / "src" / "gate"
+    files = [p for p in gate_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts]
+    assert {"review.py", "final_labels.py"} <= {p.name for p in files}
+    said = [p.relative_to(gate_dir).as_posix() for p in files
+            if "reviewer runs last" in " ".join(p.read_bytes().decode("utf-8", "replace").split())]
+    assert said == []
+    assert ("For the two sealed runs, tau2's reviewer runs after the final-run labels and the second look are "
+            "committed (DEVIATIONS.md, 2026-12-04):") in " ".join(review.__doc__.split())
+    assert final_labels.check_ready_for_review.__doc__ == (
+        "gate.review calls this before it reads a sealed run: tau2's reviewer runs after the second look is pushed.")
+
+
 def test_the_dry_run_on_v1_builds_every_prompt_with_tau2_and_calls_no_model(monkeypatch, capsys):
     import litellm
     from tau2.utils import llm_utils
