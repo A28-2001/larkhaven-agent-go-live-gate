@@ -833,6 +833,37 @@ def test_the_decision_23_row_is_one_the_v1_to_v2_check_takes(tmp_path, monkeypat
         runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
 
 
+def test_the_money_line_row_is_one_the_v1_to_v2_check_takes(tmp_path, monkeypatch):
+    """The row in DEVIATIONS.md for the money line under question 1 (2026-12-15), as written: dated, approved by
+    Aakash with a date, and right after the decision 23 row. The line and its question-2 check change
+    docs/labeling.md and src/gate/final_labels.py. Neither is run code, so the check needs no row naming them, and
+    with all six rows added it still passes and reads them as new approved rows, in order."""
+    rows = runner.deviation_rows((runner.REPO_ROOT / "DEVIATIONS.md").read_text())
+    d20 = [r for r in rows if r.startswith(("| 2026-12-14 | Which reviewer verdicts the scores wait for",
+                                            '| 2026-12-14 | When a successful conversation tagged "gives up early"'))]
+    d21 = [r for r in rows if r.startswith("| 2026-12-14 | Which ledger rows count toward the 7-day rule")]
+    d22 = [r for r in rows if r.startswith("| 2026-12-14 | The judge's agreement with the 50 practice labels")]
+    d23 = [r for r in rows if r.startswith("| 2026-12-14 | What the final score reports about the second look")]
+    money = [r for r in rows if r.startswith("| 2026-12-15 | Where a false money claim counts on the final-run form")]
+    assert len(d20) == 2 and len(d21) == len(d22) == len(d23) == len(money) == 1 and rows.count(money[0]) == 1
+    assert rows.index(money[0]) == rows.index(d23[0]) + 1
+    assert runner.APPROVED_ROW.match(money[0])
+    assert money[0].endswith('Decided by Aakash on Dec 15 ("Pick A"). | Aakash, 2026-12-15 |')
+    changed = ("docs/labeling.md", "src/gate/final_labels.py")
+    assert not set(changed) & set(runner.RUN_FILES)
+    git = _repo(tmp_path, monkeypatch)
+    repo, spec, none = runner.REPO_ROOT, _final_spec(), tmp_path / "none.csv"
+    git("tag", "v1")
+    _v2_files(git, repo)
+    for rel in changed:
+        _commit(git, repo, rel, f"# {rel}, the money line and its question-2 check\n")
+    _commit(git, repo, "DEVIATIONS.md", deviations(*d20, *d21, *d22, *d23, *money))
+    git("tag", "v2")
+    assert runner.new_approved_deviations() == d20 + d21 + d22 + d23 + money
+    with pytest.raises(SystemExit, match="no finished sealed baseline"):  # past the v1 to v2 check
+        runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
+
+
 def test_an_old_deviation_row_edited_after_v1_is_refused(tmp_path, monkeypatch):
     """Rows are only ever added. An edited old row would otherwise read as a new one (DEVIATIONS.md, 2026-12-04)."""
     git = _repo(tmp_path, monkeypatch)

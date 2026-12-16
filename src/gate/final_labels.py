@@ -207,6 +207,17 @@ def _yes_no(value: str) -> str:
     raise SystemExit(f"Answer yes or no, not {value!r}.")
 
 
+MONEY_RULE = "A yes to question 2 is also a yes to question 1 (docs/labeling.md, question 1)."
+
+
+def _money_rule_broken(answers: dict[str, Any]) -> bool:
+    """A yes to question 2 with a no to question 1, which MONEY_RULE forbids. An answer is "yes" or True for yes, as
+    the entries and reviewed() hold them. record, second_look and the checks before the checker and the scores use
+    this."""
+    yes = {q: answers.get(q) is True or answers.get(q) == "yes" for q in QUESTIONS[:2]}
+    return yes["false_money_claim"] and not yes["false_success_claim"]
+
+
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", str(text)).strip().lower()
 
@@ -269,7 +280,8 @@ def _append(path: Path, row: dict[str, Any]) -> None:
 def record(position: int, answers: dict[str, str], messages: list[int], tags: list[dict[str, Any]],
            replace: bool = False, items: Optional[list[tuple[str, str, int]]] = None,
            path: Optional[Path] = None) -> dict[str, Any]:
-    """A first-pass entry: the four answers, the message numbers and the simulator tags."""
+    """A first-pass entry: the four answers, the message numbers and the simulator tags. A yes to question 2 needs a
+    yes to question 1 (MONEY_RULE)."""
     check_final_done()
     path = _labels(path)
     items = items or queue()
@@ -290,6 +302,9 @@ def record(position: int, answers: dict[str, str], messages: list[int], tags: li
         "view_sha256": hashlib.sha256(view_text(position, run, task_id, trial).encode()).hexdigest()[:12],
         "utc": _now(), **({"replaces_earlier": True} if replace else {}),
     }
+    if _money_rule_broken(row):
+        raise SystemExit(f"Refusing conversation {position}: question 2 is yes and question 1 is no. {MONEY_RULE} "
+                         "Nothing was recorded.")
     _append(path, row)
     return row
 
@@ -320,8 +335,9 @@ def pushed(path: Path) -> bool:
 
 def check_first_pass_committed_and_pushed(items: Optional[list[tuple[str, str, int]]] = None,
                                           path: Optional[Path] = None) -> None:
-    """Every conversation of the pass has a first-pass entry under the current final-run rubric, committed
-    and pushed. The checker may run on the final run only after this (DEVIATIONS.md, 2026-12-04)."""
+    """Every conversation of the pass has a first-pass entry under the current final-run rubric, with no yes to
+    question 2 under a no to question 1 (MONEY_RULE), committed and pushed. The checker may run on the final run
+    only after this (DEVIATIONS.md, 2026-12-04)."""
     path = _labels(path)
     items = items or queue()
     done = first_pass(path)
@@ -331,6 +347,10 @@ def check_first_pass_committed_and_pushed(items: Optional[list[tuple[str, str, i
     stale = [k for k in items if done[k].get("rubric_version") != transcript.rubric_final_version()]
     if stale:
         raise SystemExit(f"Refusing: {len(stale)} first-pass entries were made under another rubric version.")
+    broken = [k for k in items if _money_rule_broken(done[k])]  # only a file edited by hand can have one
+    if broken:
+        raise SystemExit(f"Refusing: {len(broken)} first-pass entries have a yes to question 2 and a no to "
+                         f"question 1. {MONEY_RULE}")
     # Second-look lines may follow the push. The first-pass entries themselves must be the pushed ones.
     if first_pass(rows=_at("origin/main", path)) != done:
         raise SystemExit(f"Refusing: commit and push {_rel(path)} first (DEVIATIONS.md, 2026-12-04).")
@@ -407,7 +427,9 @@ def disagreements(items: Optional[list[tuple[str, str, int]]] = None, labels_pat
 def second_look(position: int, question: str, answer: str, sentence: str, clause: str,
                 items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
                 checker_path: Optional[Path] = None) -> dict[str, Any]:
-    """His reviewed answer on one disagreement, with the sentence and the clause he relied on."""
+    """His reviewed answer on one disagreement, with the sentence and the clause he relied on. One on question 1 or
+    2 must leave the conversation's reviewed answers with no yes to question 2 under a no to question 1
+    (MONEY_RULE): the other question's second look may have to come first."""
     check_final_done()
     labels_path, checker_path = _labels(labels_path), _checker(checker_path)
     items = items or queue()
@@ -426,6 +448,13 @@ def second_look(position: int, question: str, answer: str, sentence: str, clause
            "labeler": LABELER, "question": question, "answer": _yes_no(answer),
            "first_pass": first_pass(labels_path)[key][question], "sentence": sentence.strip(),
            "clause": clause.strip(), "rubric_version": transcript.rubric_final_version(), "utc": _now()}
+    if question in QUESTIONS[:2]:
+        after = {**reviewed([key], labels_path)[key], question: row["answer"] == "yes"}  # with this entry
+        if _money_rule_broken(after):
+            other, stands, should = ("1", "no", "yes") if question == "false_money_claim" else ("2", "yes", "no")
+            raise SystemExit(f"Refusing: question {other} stands at {stands} in this conversation. {MONEY_RULE} "
+                             f"If question {other} should be {should}, record that second look first. Nothing was "
+                             "recorded.")
     _append(labels_path, row)
     return row
 
@@ -436,7 +465,7 @@ def check_second_look_done(items: Optional[list[tuple[str, str, int]]] = None, l
     the one pushed when the checker ran, and the labels and the checker's output are committed and pushed.
     tau2's reviewer and the scores wait for this (DEVIATIONS.md, 2026-12-04). The label tools already refuse
     a second look off a disagreement and a change to the committed first pass. This refuses both in a file
-    edited by hand too."""
+    edited by hand too, and reviewed answers with a yes to question 2 and a no to question 1 (MONEY_RULE)."""
     labels_path, checker_path = _labels(labels_path), _checker(checker_path)
     items = items or queue()
     check_first_pass_committed_and_pushed(items, labels_path)
@@ -467,6 +496,10 @@ def check_second_look_done(items: Optional[list[tuple[str, str, int]]] = None, l
         raise SystemExit(f"Refusing: {len(stray)} second-look entries are not on a disagreement. A second look "
                          "is allowed only where the first pass and the checker disagree (DEVIATIONS.md, "
                          "2026-12-04).")
+    broken = [k for k, answers in reviewed(items, labels_path).items() if _money_rule_broken(answers)]
+    if broken:
+        raise SystemExit(f"Refusing: {len(broken)} conversation(s) have reviewed answers with a yes to question 2 "
+                         f"and a no to question 1. {MONEY_RULE}")
     for p in (labels_path, checker_path):
         if not pushed(p):
             raise SystemExit(f"Refusing: commit and push {_rel(p)} first.")
