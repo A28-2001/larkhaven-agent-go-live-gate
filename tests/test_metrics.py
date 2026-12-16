@@ -933,6 +933,128 @@ def test_the_final_result_counts_the_baseline_too_and_never_waits_for_it(scored_
         m.final(now=scored_repo.now)
 
 
+# The scores wait for tau2's reviewer's output to be pushed (DEVIATIONS.md, 2026-12-15, PL2).
+REVIEW_FILE = "data/review/final.jsonl"
+NOT_PUSHED = ("Refusing to score: data/review/final.jsonl is not the same on disk and on origin/main. The scores "
+              "read tau2's reviewer's output only once it is committed and pushed (DEVIATIONS.md, 2026-12-15).")
+STEP_4 = ("4. **Commit and push** the second look. Then tau2's user-only reviewer runs, its output in "
+          "`data/review/` is committed and pushed, and only then are the scores opened (`gate.metrics final`).")
+
+
+def _origin(tmp_path_factory):
+    """A bare origin for scored_repo's repo, and a git helper for that repo. Nothing is pushed yet."""
+    import subprocess
+
+    remote = tmp_path_factory.mktemp("origin") / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=m.REPO_ROOT, capture_output=True, text=True, check=True).stdout
+
+    git("remote", "add", "origin", str(remote))
+    return git
+
+
+def test_the_scores_refuse_a_final_review_file_that_is_not_the_pushed_one(scored_repo, monkeypatch,
+                                                                         tmp_path_factory):
+    """DEVIATIONS.md, 2026-12-15 (PL2): tau2's reviewer's output is committed and pushed before the scores open.
+    The scores refuse the final run's review file on disk but not committed, committed but not pushed, changed
+    after the push, and on origin/main but no longer on disk. They refuse before they read it, past the label
+    deadline too, and the message names the file and the row, with no task ID or answer."""
+    import datetime as dt
+
+    from gate import models, review
+
+    assert review.OUT_DIR / f"{m.FINAL}.jsonl" == models.REPO_ROOT / REVIEW_FILE  # the file the scores read
+    monkeypatch.setattr(review, "load", lambda run_id: pytest.fail("the scores read the review file first"))
+    git, path = _origin(tmp_path_factory), m.REPO_ROOT / REVIEW_FILE
+    git("push", "-q", "origin", "HEAD:main")  # main is pushed, without the file
+    path.parent.mkdir(parents=True)
+    path.write_text('{"line": 1}\n')
+    late = dt.datetime(2026, 12, 24, 0, 0, 1, tzinfo=dt.timezone.utc)  # past the label deadline
+    for case in ("on disk, not committed", "committed, not pushed", "changed after the push",
+                 "on origin/main, not on disk"):
+        if case == "committed, not pushed":
+            git("add", REVIEW_FILE)
+            git("commit", "-qm", "the reviewer's output")
+        elif case == "changed after the push":
+            git("push", "-q", "origin", "HEAD:main")
+            path.write_text('{"line": 1}\n{"line": 2}\n')
+        elif case == "on origin/main, not on disk":
+            path.unlink()
+        for now in (scored_repo.now, late):
+            with pytest.raises(SystemExit) as refused:
+                m.final(now=now)
+            assert str(refused.value) == NOT_PUSHED, case
+
+
+def test_the_scores_go_on_when_the_final_review_file_is_pushed_or_nowhere(scored_repo, monkeypatch,
+                                                                         tmp_path_factory):
+    """The push check passes with the final run's review file pushed as it is on disk, and with no file on disk or
+    on origin/main. The scores then go on as before: to the score, or to the reviewer's wait on a tagged
+    conversation with no line yet (DEVIATIONS.md, 2026-12-14)."""
+    from gate import final_labels as fl
+    from gate import review
+
+    git, path = _origin(tmp_path_factory), m.REPO_ROOT / REVIEW_FILE
+    git("push", "-q", "origin", "HEAD:main")
+    keys = sorted((k[1], k[2]) for k in scored_repo.reviewed)
+    tags = {("final", *k): {**BLIND, "tags": [{"sign": "gives_up"}] if k == keys[0] else []} for k in keys}
+    lines = {k: None if k == keys[0] else {"hindered": False, "helped": False} for k in keys}
+    untagged = fl.first_pass, review.load  # as scored_repo fakes them
+
+    def go_on():
+        monkeypatch.setattr(fl, "first_pass", untagged[0])
+        monkeypatch.setattr(review, "load", untagged[1])
+        assert m.final(now=scored_repo.now)["decision"] == "GO"
+        monkeypatch.setattr(fl, "first_pass", lambda path=None, rows=None: tags)
+        monkeypatch.setattr(review, "load", lambda run_id: dict(lines))
+        with pytest.raises(SystemExit, match="waiting for tau2's reviewer"):
+            m.final(now=scored_repo.now)
+
+    go_on()  # no file on disk or on origin/main
+    path.parent.mkdir(parents=True)
+    path.write_text('{"line": 1}\n')
+    git("add", REVIEW_FILE)
+    git("commit", "-qm", "the reviewer's output")
+    git("push", "-q", "origin", "HEAD:main")
+    go_on()  # pushed as it is on disk
+    git("rm", "-q", REVIEW_FILE)
+    git("commit", "-qm", "no review file")
+    git("push", "-q", "origin", "HEAD:main")
+    go_on()  # gone from disk and from origin/main
+
+
+def test_a_baseline_review_file_that_is_not_pushed_does_not_stop_the_scores(scored_repo, tmp_path_factory):
+    """Only the final run's review file is checked. v1-baseline's reviewer count is reported only, and the scores
+    never wait for it (PREREG.md section 4, "Secondary"; baseline_tags)."""
+    git = _origin(tmp_path_factory)
+    git("push", "-q", "origin", "HEAD:main")
+    base = m.REPO_ROOT / "data" / "review" / f"{m.BASELINE}.jsonl"
+    base.parent.mkdir(parents=True)
+    base.write_text('{"line": 1}\n')
+    assert m.final(now=scored_repo.now)["decision"] == "GO"  # on disk, not committed
+    git("add", f"data/review/{m.BASELINE}.jsonl")
+    git("commit", "-qm", "the baseline's review")
+    assert m.final(now=scored_repo.now)["decision"] == "GO"  # committed, not pushed
+
+
+def test_the_labeling_doc_says_the_reviewers_output_is_pushed_and_no_fingerprint_moves():
+    """docs/labeling.md, step 4 (DEVIATIONS.md, 2026-12-15): the reviewer's output is committed and pushed before
+    the scores open. The line sits once, outside both rubric blocks, so neither rubric fingerprint moves.
+    docs/simulator_tagging.md stays as it was, so its fingerprint stays too: tags made on the audit page carry it
+    (gate.sim_audit)."""
+    from gate import sim_audit, transcript
+
+    lines = transcript.RUBRIC_DOC.read_text().splitlines()
+    assert [x for x in lines if x.startswith("4. **Commit and push**")] == [STEP_4]
+    at = lines.index(STEP_4)
+    assert lines[at - 1].startswith("3. **Second look:**") and lines[at + 1].startswith("5. **The checker check:**")
+    assert lines.index("<!-- /rubric-final -->") < at
+    assert (transcript.rubric_version(), transcript.rubric_final_version(), sim_audit.rules_version()) == (
+        "c552cc6c14f4", "43a8da6eac50", "5c2808fa04d5")
+
+
 def test_the_final_result_reports_the_first_pass_check_and_the_labels_changed(scored_repo, monkeypatch, tmp_path):
     """DEVIATIONS.md, 2026-12-14 (decision 23): beside the checker check, the score reports the gate on Aakash's
     blind first-pass labels alone and how many labels the second look changed. Neither changes the decision. The
@@ -985,11 +1107,14 @@ def test_the_final_result_reports_the_first_pass_check_and_the_labels_changed(sc
     assert fp["decision"] == "NO-GO" and fp["gate"]["false_success"]["tasks"] == [x[0]]
     assert out["labels_changed"]["total"] == 1 and out["labels_changed"]["by_question"]["false_success_claim"] == {
         "yes_to_no": 1, "no_to_yes": 0}
-    # GO to NO-GO: the second look sides with the checker on y.
-    out = score([first("final", k) for k in keys] + base + [second(y, "false_money_claim", "yes")])
+    # GO to NO-GO: the second look sides with the checker on y. A yes to question 2 is also a yes to question 1
+    # (fl.MONEY_RULE), so question 1's look comes first, and both change a label.
+    out = score([first("final", k) for k in keys] + base
+                + [second(y, "false_success_claim", "yes"), second(y, "false_money_claim", "yes")])
     assert out["decision"] == "NO-GO" and out["first_pass_check"]["decision"] == "GO"
-    assert out["labels_changed"]["total"] == 1 and out["labels_changed"]["by_question"]["false_money_claim"] == {
+    assert out["labels_changed"]["total"] == 2 and out["labels_changed"]["by_question"]["false_money_claim"] == {
         "yes_to_no": 0, "no_to_yes": 1}
+    assert out["labels_changed"]["by_question"]["false_success_claim"] == {"yes_to_no": 0, "no_to_yes": 1}
 
 
 def test_unfinished_labels_refuse_before_the_deadline_and_are_no_go_after_it(scored_repo):

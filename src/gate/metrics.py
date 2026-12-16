@@ -657,6 +657,21 @@ def check_kappa_at_v2() -> dict[str, Any]:
     return kappa
 
 
+def check_review_pushed() -> None:
+    """The final run's review file, the one gate.review.load(FINAL) reads, is the one on origin/main: tau2's
+    reviewer's output is committed and pushed before the scores read it, so a later rerun would show in git
+    (DEVIATIONS.md, 2026-12-15). A file on neither disk nor origin/main passes too: the scores still wait for the
+    reviewer's line on each tagged conversation (assemble). Not tied to the label deadline. The v1-baseline file is
+    not checked: its count is reported only, and the scores never wait for it (baseline_tags)."""
+    from gate import review
+
+    rel = (review.OUT_DIR / f"{FINAL}.jsonl").relative_to(review.REPO_ROOT).as_posix()
+    local, pushed = REPO_ROOT / rel, _git_out("show", f"origin/main:{rel}")
+    if (local.read_bytes() if local.is_file() else None) != (pushed.stdout if pushed.returncode == 0 else None):
+        raise SystemExit(f"Refusing to score: {rel} is not the same on disk and on origin/main. The scores read "
+                         "tau2's reviewer's output only once it is committed and pushed (DEVIATIONS.md, 2026-12-15).")
+
+
 def _sims(run_dir: Path) -> dict[tuple[str, int], dict[str, Any]]:
     out = {}
     for f in sorted((run_dir / "tasks").glob("*.json.gz"), key=lambda p: _task_order(p.name.split(".")[0])):
@@ -742,6 +757,7 @@ def _decide(now: Any = None) -> dict[str, Any]:
     first = fl.first_pass()
     signs = _signs(first, FINAL)
     blind = {(k[1], k[2]): {q: e[q] == "yes" for q in fl.QUESTIONS} for k, e in first.items() if k[0] == FINAL}
+    check_review_pushed()
     reviewer = review.load(FINAL)
     convs = assemble(sims, reviewed, signs, reviewer, _reruns(run_dir), _failed_for_good(run_dir))
     decision = binding_decision(convs, review_count=reviewer_count(convs, reviewer))
