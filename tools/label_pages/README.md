@@ -11,6 +11,10 @@ The code of the phone pages Aakash labels and tags on, with the scripts that fee
 - `sim_audit/`: the simulator audit page (PREREG.md section 8).
   - `index.html`: the page. "No sign" and "Remove" ask before they drop what a tag holds, and a quote starts empty (critique 3, D9). This fixed version is not published yet.
   - `export.py` and `import_tags.py`, as above, with `gate.sim_audit`. The export writes the first 20. If more than 2 of them are tagged, the other 10 v1 practice conversations (positions 21 to 30) are read too (DEVIATIONS.md, 2026-12-13): `export.py OUT_DIR --with-other-10` writes all 30. The first 20 views stay the same, so their saved tags still match.
+- `final/`: the page for the first pass over the 120 sealed conversations (docs/labeling.md, "The final run"). Not published yet.
+  - `index.html`: the page. The answers come after the database changes, tool results show in full, and questions 1 to 4 each take yes, no or unsure, with "Clear". It asks before it drops what a tag holds.
+  - `export.py`: writes `views.json` and `meta.json` from a blind copy of each sealed task file, made by an allow list (D6). It refuses before the final run is done.
+  - `import_first_pass.py`: checks the page's records and records them with `gate.final_labels record`.
 - `blind_guard.py`: the check each export runs before it writes a file.
 - `page_docs.py`: reads pulled page documents.
 
@@ -28,11 +32,38 @@ The code of the phone pages Aakash labels and tags on, with the scripts that fee
 
    `uv run python tools/label_pages/sim_audit/import_tags.py PULL --backup BACKUP_FILE`
 
+## The final-run page
+
+The same steps, with these differences.
+
+1. **Export** once the final run is done. It writes the 120 places in the order `gate.final_labels` gives, each with the fingerprint of the view `gate.final_labels show` writes, and the fingerprints of the rubric-final block and the tagging rules (43a8da6eac50 and 5c2808fa04d5 today).
+
+   `uv run python tools/label_pages/final/export.py OUT_DIR`
+
+2. **Publish** with two capabilities and nothing else: `db`, one document per conversation in `answers` (f01 to f120), and `downloads`, for the "Download my answers" button.
+3. **Answer.** A conversation is complete when questions 1 to 4 are yes or no, question 5 has message numbers or "none", and it has tags or "no sign". Unsure is never recorded. A yes to question 2 with a no to question 1 shows the money rule, and the conversation stays open until you change an answer: the page never changes one itself.
+4. **Bring the answers back** after every session. "Download my answers" saves one JSON list of the page's records. Where a view cannot download, the page says so and hides the button, and a helper agent pulls the documents instead, as in step 3 of "The steps". Both kinds of pull give the same records.
+5. **Check, then record.** `status --export` counts the answers not recorded yet and shows the hours left. A record with an unsure or empty answer is left for later and counted. A yes to question 2 under a no to question 1 is refused, and then nothing is recorded.
+
+   `uv run python -m gate.final_labels status --export PULL`
+
+   `uv run python tools/label_pages/final/import_first_pass.py PULL --check`
+
+   `uv run python tools/label_pages/final/import_first_pass.py PULL --backup BACKUP_FILE`
+
+**Second looks** are in the terminal, once the first pass is pushed and the checker has run. `disagreements` lists each place and question still owed one. `second` checks the place, question, answer and clause first, then asks for the sentence: paste it on one line at the prompt and press Enter. The sentence is not an argument, because the shell changes it. QUESTION is a question's name as `disagreements` gives it, and CLAUSE names the PREREG.md or docs/checker_rules.md clause you relied on.
+
+   `uv run python -m gate.final_labels disagreements`
+
+   `uv run python -m gate.final_labels second POSITION --question QUESTION --answer yes --clause "CLAUSE"`
+
+**The times.** For each conversation the page keeps three times, in UTC from the phone: first opened, first complete and last saved. When the import first records a conversation's answers, it adds a row to `data/labels/final_times.jsonl`: the place, the view fingerprint, the three times and the import's UTC. A later pull never changes a row. The times are for the memo only: no file under `src/gate/` names that file, and `final_labels.jsonl` keeps the fields `record` writes.
+
 ## What the code keeps
 
 - **Blind data.** Each export refuses a hidden run's name, a difficult-customer style or its text, a name of tau2's caller personas, and a score word. The lists come from the gate's code and tau2's pack.
-- **The same view.** Each view carries the fingerprint of the text the gate shows (`gate.labels show`, `gate.sim_audit show`). An import refuses an answer given on any other view, or under other rules.
+- **The same view.** Each view carries the fingerprint of the text the gate shows (`gate.labels show`, `gate.sim_audit show`, `gate.final_labels show`). An import refuses an answer given on any other view, or under other rules.
 - **All or nothing.** If one document fails a check, nothing is recorded. A document recorded already the same way is skipped; one recorded differently is refused.
 - **Counts only.** The imports print counts and places, never an answer, a quote, a run or a task.
 
-Tests: `tests/test_label_pages.py`, on the v1 practice run and made-up page documents.
+Tests: `tests/test_label_pages.py` and `tests/test_final_page.py`, on the v1 practice run, made-up runs and made-up page documents.

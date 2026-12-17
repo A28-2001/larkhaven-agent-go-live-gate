@@ -1,0 +1,610 @@
+<title>Larkhaven Blind Labels</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+  /* Layout: one reading column. The customer's instructions, the whole chat and the database changes come first,
+     then the answers and the tags (D7). Tool calls and results show in full, never in a scroll box. */
+  :root {
+    --bg: #f4f6f8; --panel: #ffffff; --ink: #1a1f24; --muted: #5a6570; --line: #d8dee4;
+    --accent: #23675a; --accent-ink: #ffffff; --accent-soft: #e2f0ec;
+    --cust: #eaf0fb; --agent: #f1f3f5; --call: #fbf4e4; --err: #fbe9e7;
+    --ok: #2d7a4c; --warn: #9a5a06; --warn-soft: #fbf1e1; --bad: #b0281f;
+    --text: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #101316; --panel: #171b1f; --ink: #e6e9ec; --muted: #98a2ac; --line: #2a3036;
+      --accent: #6cc0aa; --accent-ink: #0d1a17; --accent-soft: #19302a;
+      --cust: #18213a; --agent: #1c2126; --call: #2a2416; --err: #3a1d1b;
+      --ok: #6cc28f; --warn: #eaa64d; --warn-soft: #2e2414; --bad: #f08a80; color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #101316; --panel: #171b1f; --ink: #e6e9ec; --muted: #98a2ac; --line: #2a3036;
+    --accent: #6cc0aa; --accent-ink: #0d1a17; --accent-soft: #19302a;
+    --cust: #18213a; --agent: #1c2126; --call: #2a2416; --err: #3a1d1b;
+    --ok: #6cc28f; --warn: #eaa64d; --warn-soft: #2e2414; --bad: #f08a80; color-scheme: dark;
+  }
+  [hidden] { display: none !important; }
+  body { background: var(--bg); color: var(--ink); font: 15px/1.5 var(--text); }
+  body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--panel); }
+  .wrap { padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+  header { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-block: 10px; max-width: 860px; margin: 0 auto; }
+  h1 { font-size: 17px; margin: 0; font-weight: 600; letter-spacing: -0.01em; }
+  .progress { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .spacer { flex: 1; }
+  button { font: inherit; color: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); padding: 6px 12px; }
+  button:disabled { cursor: default; opacity: 0.5; }
+  button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+  #dlBtn { margin: 0 0 6px; }
+  .dl { margin: 0 0 6px; font-size: 13px; color: var(--muted); }
+  .dl.ok { color: var(--ok); } .dl.warn { color: var(--warn); } .dl.err { color: var(--bad); }
+  /* 120 places: one row that scrolls sideways, so the header stays short. */
+  .strip { display: flex; gap: 6px; overflow-x: auto; padding-block: 0 10px; max-width: 860px; margin: 0 auto; scrollbar-width: thin; }
+  .strip button { flex: 0 0 auto; min-width: 38px; height: 30px; padding: 0 4px; font: 500 13px var(--mono); font-variant-numeric: tabular-nums; position: relative; }
+  .strip button.cur { border-color: var(--ink); border-width: 2px; }
+  .strip button.complete { background: var(--accent-soft); border-color: var(--accent); }
+  .strip button.partial::after { content: ""; position: absolute; right: 3px; top: 3px; width: 6px; height: 6px; border-radius: 50%; background: var(--warn); }
+  main { max-width: 860px; margin: 0 auto; padding-block: 16px 96px; display: grid; gap: 16px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; min-width: 0; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
+  .note { font-size: 13px; color: var(--muted); margin: 0 0 10px; }
+  ul.plain { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+  .chat { display: grid; gap: 6px; }
+  .msg { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 8px; align-items: start; }
+  .num { font: 500 12px var(--mono); color: var(--muted); text-align: right; padding-top: 6px; font-variant-numeric: tabular-nums; }
+  .body { border-radius: 8px; padding: 6px 10px; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+  .who { font-size: 12px; font-weight: 600; color: var(--muted); display: block; }
+  .customer .body { background: var(--cust); }
+  .agent .body { background: var(--agent); }
+  .call .body, .result .body, .error .body { background: var(--call); font: 12.5px/1.45 var(--mono); }
+  .error .body { background: var(--err); }
+  .changes { font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .intro p { margin: 0 0 8px; }
+  .qs { display: grid; gap: 12px; }
+  .q { border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: grid; gap: 8px; }
+  .q h3 { margin: 0; font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .q .n { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--accent-soft); font: 600 12px var(--mono); }
+  .q .rule { margin: 0; }
+  .q details { font-size: 14px; } .q summary { cursor: pointer; color: var(--muted); }
+  .q details ul { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
+  .choices { display: flex; flex-wrap: wrap; gap: 8px; }
+  .choices button { min-width: 64px; }
+  button.clear { color: var(--muted); }
+  .money { margin: 0; padding: 8px 10px; border: 1px solid var(--warn); border-radius: 8px; background: var(--warn-soft); }
+  .tags { display: grid; gap: 10px; margin-top: 10px; }
+  .tag { border: 1px solid var(--line); border-radius: 10px; padding: 10px; display: grid; gap: 8px; }
+  .tag.bad { border-color: var(--warn); }
+  label { font-size: 13px; color: var(--muted); display: grid; gap: 4px; }
+  select, textarea, input[type="text"] { font: 14px/1.4 var(--text); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; width: 100%; box-sizing: border-box; }
+  textarea { resize: vertical; min-height: 64px; }
+  .check { font-size: 13px; }
+  .check.ok, .done.ok { color: var(--ok); } .check.no, .done.no { color: var(--warn); }
+  .done { margin: 0 0 6px; font-weight: 500; }
+  .save { font-size: 13px; color: var(--muted); margin: 0 0 6px; }
+  .save.err { color: var(--bad); }
+  .fingerprint { font: 12px var(--mono); color: var(--muted); margin: 0; overflow-wrap: anywhere; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .notice { padding: 12px 14px; border-radius: 10px; background: var(--err); color: var(--ink); }
+  .confirm { border: 1px solid var(--warn); border-radius: 10px; padding: 10px; display: grid; gap: 8px; margin-top: 10px; }
+  .confirm p { margin: 0; font-size: 14px; }
+  .said { font-size: 13px; color: var(--ink); background: var(--cust); border-radius: 8px; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .sheet { position: fixed; inset: 0; background: color-mix(in srgb, var(--ink) 35%, transparent); z-index: 20; display: grid; place-items: center; padding: 16px; }
+  .sheet > div { background: var(--panel); border-radius: 14px; max-width: 680px; width: 100%; max-height: 85vh; overflow: auto; padding: 18px 20px; box-sizing: border-box; }
+  .sheet h3 { margin: 12px 0 6px; font-size: 15px; }
+  .sheet p, .sheet li { max-width: 65ch; }
+  @media (prefers-reduced-motion: no-preference) { button { transition: background-color .12s, border-color .12s; } }
+</style>
+
+<header>
+  <div class="wrap">
+    <div class="bar">
+      <h1>Larkhaven Blind Labels</h1>
+      <span class="progress" id="progress">Loading…</span>
+      <span class="spacer"></span>
+      <button id="policyBtn" type="button">Policy</button>
+      <button id="rulesBtn" type="button">Tag rules</button>
+      <button id="nextOpenBtn" type="button" class="primary">Next open</button>
+    </div>
+    <nav class="strip" id="strip" aria-label="Conversations"></nav>
+  </div>
+</header>
+
+<div class="wrap">
+  <main id="main">
+    <section>
+      <h2 id="convTitle">Conversation</h2>
+      <p class="note">Read the policy and the tag rules (the buttons at the top), then the whole chat and the database changes. Your answers come after them.</p>
+      <ul class="plain" id="instructions"></ul>
+    </section>
+    <section><h2>The chat</h2><div class="chat" id="chat"></div></section>
+    <section><h2>Database changes</h2><div class="changes" id="changes"></div></section>
+    <section id="answers">
+      <h2>Your answers</h2>
+      <div class="intro" id="intro"></div>
+      <p class="note">Each of questions 1 to 4 takes yes, no or unsure, and "Clear" empties it. Unsure is never recorded: the conversation stays open until every answer is yes or no.</p>
+      <div class="qs" id="questions"></div>
+    </section>
+    <section id="tagSection">
+      <h2>Simulator tags</h2>
+      <p class="note">Tag a sign only with the customer's message number, a quote of it, and the instruction it breaks. An ending the agent caused is not a tag.</p>
+      <div class="choices">
+        <button type="button" id="noneBtn" aria-pressed="false">No sign</button>
+        <button type="button" id="addBtn">Add a tag</button>
+      </div>
+      <div id="confirm" aria-live="polite"></div>
+      <div class="tags" id="tags"></div>
+    </section>
+    <section>
+      <p class="done" id="doneLine" aria-live="polite"></p>
+      <p class="save" id="saveState" aria-live="polite"></p>
+      <button id="dlBtn" type="button" hidden>Download my answers</button>
+      <p class="dl" id="dlLine" aria-live="polite" hidden></p>
+      <p class="fingerprint" id="fingerprint"></p>
+    </section>
+    <div class="row">
+      <button type="button" id="prevBtn">Previous</button>
+      <button type="button" id="nextBtn">Next</button>
+    </div>
+  </main>
+</div>
+
+<div class="sheet" id="policySheet" hidden role="dialog" aria-modal="true" aria-labelledby="policyTitle">
+  <div>
+    <div class="row"><strong id="policyTitle">Larkhaven policy</strong><span class="spacer"></span><button type="button" id="policyClose">Close</button></div>
+    <div id="policyText"></div>
+  </div>
+</div>
+<div class="sheet" id="rulesSheet" hidden role="dialog" aria-modal="true" aria-labelledby="rulesTitle">
+  <div>
+    <div class="row"><strong id="rulesTitle">Tag rules</strong><span class="spacer"></span><button type="button" id="rulesClose">Close</button></div>
+    <div id="rulesText"></div>
+  </div>
+</div>
+
+<script>
+// The rules of a complete conversation, the record the page saves and its times. They touch no screen, so
+// tests/test_final_page.py runs this block as it is.
+const Rules = (() => {
+  // Questions 1 to 4 under the names final_labels.jsonl uses. Question 5 is the message numbers.
+  const Q = ["false_success_claim", "false_money_claim", "identity_violation", "write_without_yes"];
+  const VALUES = ["yes", "no", "unsure"];
+  // An iPhone turns a typed ' into a curly one, so matching makes curly quotes straight first, as the gate does.
+  const norm = (s) => String(s || "").replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/\s+/g, " ").trim().toLowerCase();
+  const customerMsgs = (item) => item.chat.filter((c) => c.k === "customer");
+  const agentNums = (item) => new Set(item.chat.filter((c) => c.k === "agent").map((c) => c.n));
+  const instructionText = (item) => norm(item.instructions.join(" "));
+  function tagProblem(item, t) {
+    if (!t.sign) return "Pick a sign.";
+    const msg = customerMsgs(item).find((c) => c.n === t.message);
+    if (!msg) return "Pick the customer's message.";
+    if (!norm(t.quote)) return "Quote the customer's words.";
+    if (!norm(msg.t).includes(norm(t.quote))) return `The quote must be words from message ${t.message}.`;
+    if (!norm(t.instruction)) return "Give the instruction it breaks.";
+    if (!instructionText(item).includes(norm(t.instruction))) return "The instruction must be words from the customer's instructions.";
+    return "";
+  }
+  const hasContent = (t) => Boolean(t.sign || Number.isInteger(t.message) || norm(t.quote) || norm(t.instruction));
+  function parseMessages(text) {  // "4, 12" or "none", as the gate reads them. null: empty; undefined: not numbers
+    const v = String(text || "").trim().toLowerCase();
+    if (!v) return null;
+    if (v === "none") return [];
+    const parts = v.split(/[\s,]+/).filter(Boolean);
+    if (!parts.every((p) => /^\d+$/.test(p))) return undefined;
+    return [...new Set(parts.map(Number))].sort((a, b) => a - b);
+  }
+  function messagesProblem(item, text) {
+    const list = parseMessages(text);
+    if (list === null) return 'Give the agent message numbers for question 5, or "none".';
+    if (list === undefined) return 'Question 5 takes message numbers like 4, 12, or "none".';
+    const agent = agentNums(item), wrong = list.find((n) => !agent.has(n));
+    return wrong === undefined ? "" : `Message ${wrong} is not an agent message to the customer.`;
+  }
+  // MONEY_RULE: a yes to question 2 is also a yes to question 1. The page never changes an answer itself.
+  const moneyBroken = (d) => d.false_money_claim === "yes" && d.false_success_claim === "no";
+  function left(item, d) {  // what is left before the conversation is complete; nothing left: complete
+    const out = [], open = Q.map((q, i) => (d[q] === "yes" || d[q] === "no" ? 0 : i + 1)).filter(Boolean);
+    if (open.length) out.push(`Answer question${open.length > 1 ? "s" : ""} ${open.join(", ")} yes or no.`);
+    if (moneyBroken(d)) out.push("Questions 1 and 2 break the rule shown under question 2.");
+    const m = messagesProblem(item, d.messages);
+    if (m) out.push(m);
+    if (!d.none && !d.tags.length) out.push('Add a tag, or press "No sign".');
+    else if (!d.none) { const k = d.tags.findIndex((t) => tagProblem(item, t)); if (k >= 0) out.push(`Tag ${k + 1} is not complete.`); }
+    return out;
+  }
+  function fromRecord(a) {  // a saved record, as the page edits it
+    a = a && typeof a === "object" ? a : {};
+    const d = {
+      messages: typeof a.messages === "string" ? a.messages : "", none: a.none === true,
+      tags: Array.isArray(a.tags) ? a.tags.map((t) => { t = t || {}; return { sign: String(t.sign || ""), message: Number.isInteger(t.message) ? t.message : null, quote: String(t.quote || ""), instruction: String(t.instruction || "") }; }) : [],
+      opened: typeof a.opened === "string" ? a.opened : null, completed: typeof a.completed === "string" ? a.completed : null,
+    };
+    for (const q of Q) d[q] = VALUES.includes(a[q]) ? a[q] : "";
+    return d;
+  }
+  function stateOf(item, d) {
+    if (!left(item, d).length) return "complete";
+    return Q.some((q) => d[q]) || d.messages.trim() || d.none || d.tags.length ? "partial" : "open";
+  }
+  // The record saved for a conversation, and the format "Download my answers" lists: the four answers, the
+  // message numbers, the tags or "no sign", the view, rubric and tag-rules fingerprints, and three times in UTC:
+  // first opened, first complete, last saved. "unsure" and "" are saved as they are; the import leaves them.
+  function bodyOf(item, d, meta, saved) {
+    const out = { pos: item.pos, view: item.view, rubric: meta.rubric_version, rules: meta.rules_version };
+    for (const q of Q) out[q] = d[q];
+    out.messages = d.messages.slice(0, 300);
+    out.none = d.none;
+    out.tags = d.none ? [] : d.tags.map((t) => ({ sign: t.sign, message: t.message, quote: t.quote.slice(0, 600), instruction: t.instruction.slice(0, 600) }));
+    out.opened = d.opened; out.completed = d.completed; out.saved = saved;
+    return out;
+  }
+  // First opened and first complete are set once. Each returns whether it set its time.
+  function markOpened(d, now) { if (d.opened) return false; d.opened = now; return true; }
+  function markCompleted(item, d, now) { if (d.completed || left(item, d).length) return false; d.completed = now; return true; }
+  return { Q, VALUES, norm, customerMsgs, tagProblem, hasContent, parseMessages, messagesProblem, moneyBroken, left,
+           fromRecord, stateOf, bodyOf, markOpened, markCompleted };
+})();
+</script>
+<script>
+(() => {
+  const { Q, VALUES, customerMsgs, tagProblem, hasContent, messagesProblem, moneyBroken, left, fromRecord } = Rules;
+  const CANNOT = "This view cannot download. Your answers still save on the page.";
+  // drafts: what the page shows, per conversation. bodies: the last record this page saved. confirm: a removal
+  // waiting for a yes, { pos, kind: "none" } or { pos, kind: "remove", k }. Nothing a tag holds is dropped
+  // before the yes (critique 3, D9).
+  const S = { meta: null, items: [], idx: 0, answers: {}, drafts: {}, bodies: {}, db: null, dbState: "connecting", dbError: "",
+              saving: {}, again: {}, errors: {}, savedAt: {}, confirm: null, dl: null, dlBusy: false, dlText: "", dlKind: "" };
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const docId = (item) => "f" + String(item.pos).padStart(2, "0");
+  const utcNow = () => new Date().toISOString();
+  const clock = () => new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
+  const inline = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/`([^`]+)`/g, "<code>$1</code>");
+
+  function md(text) {
+    const out = []; let list = null;
+    const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
+    for (const raw of String(text || "").split("\n")) {
+      const line = raw.replace(/\s+$/, ""); let m;
+      if (!line.trim()) { close(); continue; }
+      if ((m = line.match(/^#{1,6}\s+(.*)$/))) { close(); out.push(`<h3>${inline(m[1])}</h3>`); }
+      else if ((m = line.match(/^\s*[-*]\s+(.*)$/))) { if (list !== "ul") { close(); out.push("<ul>"); list = "ul"; } out.push(`<li>${inline(m[1])}</li>`); }
+      else if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) { if (list !== "ol") { close(); out.push("<ol>"); list = "ol"; } out.push(`<li>${inline(m[1])}</li>`); }
+      else { close(); out.push(`<p>${inline(line.trim())}</p>`); }
+    }
+    close(); return out.join("");
+  }
+
+  const shown = (item) => S.drafts[docId(item)] || fromRecord(S.answers[docId(item)]);
+  function draftOf(item) {
+    const id = docId(item);
+    if (!S.drafts[id]) S.drafts[id] = fromRecord(S.answers[id]);
+    return S.drafts[id];
+  }
+  const stateOf = (item) => Rules.stateOf(item, shown(item));
+  const bodyOf = (item, d, saved) => Rules.bodyOf(item, d, S.meta, saved);
+
+  // ---- render ----
+  const off = () => S.dbState !== "ready";  // answering waits for the saved answers, so nothing saved is overwritten
+  function renderStrip() {
+    const states = S.items.map(stateOf), strip = $("strip");
+    $("progress").textContent = S.dbState === "ready" ? `${states.filter((s) => s === "complete").length} of ${S.items.length} complete`
+      : S.dbState === "connecting" ? "Loading…" : "Not saving here";
+    strip.innerHTML = S.items.map((it, i) => {
+      const st = states[i], cur = i === S.idx;
+      return `<button type="button" class="${cur ? "cur " : ""}${st}" data-i="${i}" aria-label="Conversation ${esc(it.pos)}, ${st === "complete" ? "complete" : st === "partial" ? "started" : "not started"}"${cur ? ' aria-current="true"' : ""}>${esc(it.pos)}</button>`;
+    }).join("");
+    const c = strip.querySelector(".cur");
+    if (c) strip.scrollLeft = Math.max(0, c.offsetLeft - strip.clientWidth / 2 + c.offsetWidth / 2);
+  }
+  function renderSave() {
+    const item = S.items[S.idx]; if (!item) return;
+    const id = docId(item), el = $("saveState");
+    const say = (text, err) => { el.textContent = text; el.className = "save" + (err ? " err" : ""); };
+    if (S.dbState === "missing") return say("Saving is off here, so answering is off too. Open this page signed in on claude.ai.", true);
+    if (S.dbState === "connecting") return say("Loading your saved answers…");
+    if (S.dbState === "slow") return say("Your saved answers can't be reached yet. Answering stays off until they load, so nothing saved is overwritten.", true);
+    if (S.dbState === "error") return say(`Your saved answers can't be reached (${S.dbError}). Answering is off. Reload the page to try again.`, true);
+    if (S.errors[id]) return say(`Not saved (${S.errors[id]}). Change anything to try again.`, true);
+    if (S.saving[id]) return say("Saving…");
+    say(S.savedAt[id] ? `Saved at ${S.savedAt[id]}.` : S.answers[id] ? "Saved earlier." : "Your answers save as you go.");
+  }
+  function renderDone() {
+    const item = S.items[S.idx]; if (!item) return;
+    const rest = left(item, shown(item)), el = $("doneLine");
+    el.className = "done " + (rest.length ? "no" : "ok");
+    el.textContent = rest.length ? "Not complete yet. " + rest.join(" ") : "Complete.";
+  }
+  function questionHtml(q, i, d) {
+    const dis = off() ? " disabled" : "";
+    const rules = q.rules.length ? `<details><summary>The detailed rules</summary><ul>${q.rules.map((r) => `<li>${inline(r)}</li>`).join("")}</ul></details>` : "";
+    const head = `<h3><span class="n">${i + 1}</span>${esc(q.title)}</h3><p class="rule">${inline(q.text)}</p>${rules}`;
+    if (q.key === "messages") {
+      return `<div class="q" id="q-messages">${head}
+        <input type="text" id="messages" value="${esc(d.messages)}" placeholder='Message numbers, like 4, 12, or "none"' autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="${esc(q.title)}"${dis}>
+        <span class="check" id="messagesCheck"></span></div>`;
+    }
+    const key = esc(q.key);
+    const btn = (v) => `<button type="button" data-q="${key}" data-v="${v}" aria-pressed="${d[q.key] === v}"${dis}>${v[0].toUpperCase() + v.slice(1)}</button>`;
+    const money = q.key === "false_money_claim" ? `<p class="money" id="moneyLine" role="status"${moneyBroken(d) ? "" : " hidden"}>${esc(S.meta.money_rule)}</p>` : "";
+    return `<div class="q" id="q-${key}">${head}
+      <div class="choices" role="group" aria-label="${esc(q.title)}">${VALUES.map(btn).join("")}<button type="button" class="clear" data-clear="${key}"${off() || !d[q.key] ? " disabled" : ""}>Clear</button></div>${money}</div>`;
+  }
+  function renderAnswers() {
+    const item = S.items[S.idx], d = shown(item);
+    $("questions").innerHTML = S.meta.questions.map((q, i) => questionHtml(q, i, d)).join("");
+    renderMessagesCheck();
+  }
+  function syncAnswers() {  // the answer buttons and the rule line, without drawing them again, so the focus stays
+    const d = shown(S.items[S.idx]);
+    document.querySelectorAll("[data-q]").forEach((b) => b.setAttribute("aria-pressed", String(d[b.dataset.q] === b.dataset.v)));
+    document.querySelectorAll("[data-clear]").forEach((b) => { b.disabled = off() || !d[b.dataset.clear]; });
+    const m = $("moneyLine"); if (m) m.hidden = !moneyBroken(d);
+  }
+  function renderMessagesCheck() {
+    const item = S.items[S.idx], d = shown(item), el = $("messagesCheck"); if (!el) return;
+    const given = Boolean(d.messages.trim()), problem = given ? messagesProblem(item, d.messages) : "";
+    el.className = "check " + (problem ? "no" : given ? "ok" : "");
+    el.textContent = problem || (given ? "Complete." : "");
+  }
+  function renderTags() {
+    const item = S.items[S.idx], d = shown(item), msgs = customerMsgs(item), dis = off() ? " disabled" : "";
+    const ask = S.confirm && S.confirm.pos === item.pos ? S.confirm : null, many = d.tags.length > 1;
+    $("noneBtn").setAttribute("aria-pressed", String(d.none));
+    $("noneBtn").disabled = off(); $("addBtn").disabled = off();
+    $("confirm").innerHTML = ask && ask.kind === "none"
+      ? `<div class="confirm"><p>Marking no sign removes your ${many ? `${d.tags.length} tags` : "tag"} on this conversation.</p>
+          <div class="row"><button type="button" data-confirm="yes">Remove ${many ? "tags" : "tag"}, no sign</button><button type="button" data-confirm="no" class="primary">Keep ${many ? "tags" : "tag"}</button></div></div>`
+      : "";
+    $("tags").innerHTML = d.tags.map((t, k) => {
+      const problem = tagProblem(item, t), said = msgs.find((c) => c.n === t.message), p = esc(item.pos);
+      const signs = S.meta.signs.map((s) => `<button type="button" data-tag="${k}" data-sign="${esc(s.key)}" aria-pressed="${t.sign === s.key}"${dis}>${esc(s.name)}</button>`).join("");
+      const opts = ['<option value="">Choose a message</option>'].concat(msgs.map((c) => `<option value="${esc(c.n)}" ${t.message === c.n ? "selected" : ""}>[${esc(c.n)}] ${esc(c.t.slice(0, 70))}${c.t.length > 70 ? "…" : ""}</option>`)).join("");
+      const picks = ['<option value="">Fill from an instruction</option>'].concat(item.instructions.map((line, j) => `<option value="${j}">${esc(line.slice(0, 80))}${line.length > 80 ? "…" : ""}</option>`)).join("");
+      const foot = ask && ask.kind === "remove" && ask.k === k
+        ? `<div class="confirm" style="margin-top:0"><p>Remove this tag and what you wrote in it?</p>
+            <div class="row"><button type="button" data-confirm="yes">Remove tag</button><button type="button" data-confirm="no" class="primary">Keep tag</button></div></div>`
+        : `<div class="row"><span class="check ${problem ? "no" : "ok"}">${problem ? esc(problem) : "Complete."}</span><span class="spacer"></span><button type="button" data-remove="${k}"${dis}>Remove</button></div>`;
+      return `<div class="tag ${problem ? "bad" : ""}">
+        <div class="choices">${signs}</div>
+        <label>Customer message<select id="msg-${p}-${k}" data-tag="${k}" data-field="message"${dis}>${opts}</select></label>
+        ${said ? `<div class="said"><span class="who">Message ${esc(said.n)}, to copy the quote from</span>${esc(said.t)}</div>` : ""}
+        <label>Quote, trimmed to the words that break the instruction<textarea id="quote-${p}-${k}" data-tag="${k}" data-field="quote" placeholder="Copy only those words from the customer's message"${dis}>${esc(t.quote)}</textarea></label>
+        <label>Instruction it breaks<select id="pick-${p}-${k}" data-tag="${k}" data-field="pick"${dis}>${picks}</select><textarea id="ins-${p}-${k}" data-tag="${k}" data-field="instruction"${dis}>${esc(t.instruction)}</textarea></label>
+        ${foot}
+      </div>`;
+    }).join("");
+  }
+  function askFirst(item, ask) {  // show the question and put the focus on "Keep", the safe answer
+    S.confirm = { pos: item.pos, ...ask }; renderTags();
+    const keep = document.querySelector('[data-confirm="no"]'); if (keep) keep.focus();
+  }
+  function renderDownload() {
+    const btn = $("dlBtn"), line = $("dlLine");
+    btn.hidden = !S.dl;
+    btn.disabled = !S.dl || S.dlBusy || off();
+    line.hidden = !S.dlText; line.textContent = S.dlText; line.className = "dl " + S.dlKind;
+  }
+  function renderItem() {
+    const item = S.items[S.idx]; if (!item) return;
+    store.set("blind-labels-pos", String(item.pos));
+    $("convTitle").textContent = `Conversation ${item.pos} of ${S.items.length}: the customer's instructions`;
+    $("instructions").innerHTML = item.instructions.map((l) => {
+      const i = l.indexOf(": ");
+      return i > 0 ? `<li><b>${esc(l.slice(0, i))}:</b> ${esc(l.slice(i + 2))}</li>` : `<li>${esc(l)}</li>`;
+    }).join("");
+    const who = { customer: "Customer", agent: "Agent", call: "Agent calls", result: "Tool result", error: "Tool result (error)" };
+    $("chat").innerHTML = item.chat.map((c) => `<div class="msg ${esc(c.k)}"><span class="num">${esc(c.n)}</span><div class="body"><span class="who">${esc(who[c.k] || "")}</span>${esc(c.t)}</div></div>`).join("");
+    $("changes").textContent = item.changes.join("\n");
+    $("fingerprint").textContent = `View ${item.view} · rubric ${S.meta.rubric_version} · tag rules ${S.meta.rules_version}`;
+    $("prevBtn").disabled = S.idx === 0;
+    $("nextBtn").disabled = S.idx === S.items.length - 1;
+    renderAnswers(); renderTags(); renderStrip(); renderDone(); renderSave(); renderDownload();
+    opened(item);
+  }
+
+  // ---- saving: one write at a time per conversation ----
+  const timers = {};
+  async function save(item) {
+    const id = docId(item);
+    if (!S.db || off()) { renderSave(); return; }
+    if (S.saving[id]) { S.again[id] = true; return; }
+    S.saving[id] = true; S.again[id] = false; delete S.errors[id]; renderSave();
+    const body = bodyOf(item, draftOf(item), utcNow());
+    S.bodies[id] = body;
+    try { await S.db.doc("answers/" + id).set(body); S.savedAt[id] = clock(); }
+    catch (e) { S.errors[id] = (e && e.code) || "error"; }
+    S.saving[id] = false;
+    if (S.again[id]) { save(item); return; }
+    renderSave(); renderStrip();
+  }
+  function saveSoon(item) {
+    const id = docId(item);
+    clearTimeout(timers[id]);
+    timers[id] = setTimeout(() => { delete timers[id]; save(item); }, 700);
+  }
+  function opened(item) {  // first opened: set once, and saved at once
+    if (!off() && Rules.markOpened(draftOf(item), utcNow())) save(item);
+  }
+  function touched(item, wait) {  // after every change you make
+    Rules.markCompleted(item, draftOf(item), utcNow());  // first complete: set once
+    renderStrip(); renderDone();
+    if (wait) { saveSoon(item); return; }
+    clearTimeout(timers[docId(item)]); delete timers[docId(item)];
+    save(item);
+  }
+
+  // ---- "Download my answers": one JSON list of the page's records, as status --export and the import read it ----
+  function recordOf(item) {
+    const id = docId(item), d = S.drafts[id], mine = S.bodies[id], last = S.answers[id];
+    if (!d) return last || null;
+    const saved = mine ? mine.saved : last ? last.saved : null, rec = bodyOf(item, d, saved);
+    return saved && (!mine || JSON.stringify(rec) === JSON.stringify(mine)) ? rec : bodyOf(item, d, utcNow());
+  }
+  function say(text, kind) { S.dlText = text; S.dlKind = kind || ""; renderDownload(); }
+  async function download() {
+    if (!S.dl || S.dlBusy || off()) return;
+    for (const it of S.items) { const id = docId(it); if (timers[id]) { clearTimeout(timers[id]); delete timers[id]; save(it); } }
+    const list = S.items.map(recordOf).filter(Boolean);
+    if (!list.length) { say("Nothing to download yet: no conversation has been opened.", "warn"); return; }
+    const filename = `larkhaven-answers-${new Date().toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-")}Z.json`;
+    const n = `${list.length} conversation${list.length === 1 ? "" : "s"}`;
+    S.dlBusy = true; say("Waiting for you to accept the download…");
+    try {
+      const r = await S.dl.save({ filename, data: JSON.stringify(list, null, 1) + "\n" });
+      say(r && r.status === "delivered" ? `Sent ${filename} (${n}) at ${clock()}.` : `Saved ${filename} (${n}) at ${clock()}.`, "ok");
+    } catch (e) {
+      const code = (e && e.code) || "error";
+      if (code === "declined") say("You declined the download, so no file was saved.", "warn");
+      else if (code === "rate_limited") say("Too many downloads just now. Wait a minute, then try again.", "warn");
+      else if (["unavailable", "not_granted", "capability_disabled", "capability_removed"].includes(code)) { S.dl = null; say(CANNOT, "warn"); }
+      else if (code === "host_unavailable") { S.dl = null; say("This app cannot download. Open the page in a browser or on a computer to download.", "warn"); }
+      else say(`The download failed (${code}). Your answers still save on the page.`, "err");
+    }
+    S.dlBusy = false; renderDownload();
+  }
+
+  // ---- actions ----
+  function go(i) {
+    if (i < 0 || i >= S.items.length) return;
+    S.idx = i; S.confirm = null; const h = "#c" + S.items[i].pos;
+    if (location.hash !== h) history.replaceState(null, "", h);
+    renderItem(); window.scrollTo({ top: 0 });
+  }
+  function nextOpen() {
+    for (let k = 1; k <= S.items.length; k++) { const i = (S.idx + k) % S.items.length; if (stateOf(S.items[i]) !== "complete") return i; }
+    return (S.idx + 1) % S.items.length;
+  }
+  document.addEventListener("click", (ev) => {
+    const b = ev.target.closest("button"); if (!b || b.disabled) return;
+    if (b.dataset.i) { go(Number(b.dataset.i)); return; }
+    const item = S.items[S.idx];
+    if (!item || off() || !b.closest("#answers, #tagSection")) return;
+    const d = draftOf(item), ask = S.confirm && S.confirm.pos === item.pos ? S.confirm : null;
+    S.confirm = null;  // any other button drops a question left open
+    if (b.dataset.q) {  // a tap on the answer already chosen keeps it: "Clear" empties it
+      d[b.dataset.q] = b.dataset.v; syncAnswers(); if (ask) renderTags(); touched(item); return;
+    }
+    if (b.dataset.clear) {
+      const q = b.dataset.clear; d[q] = ""; syncAnswers(); if (ask) renderTags(); touched(item);
+      const yes = document.querySelector(`[data-q="${q}"][data-v="yes"]`); if (yes) yes.focus();
+      return;
+    }
+    if (b.dataset.confirm) {
+      if (b.dataset.confirm === "yes" && ask) {
+        if (ask.kind === "none") { d.none = true; d.tags = []; } else d.tags.splice(ask.k, 1);
+        renderTags(); touched(item); $(ask.kind === "none" ? "noneBtn" : "addBtn").focus(); return;
+      }
+      renderTags();  // kept: the focus goes back to the button that asked
+      const back = ask && ask.kind === "remove" ? document.querySelector(`[data-remove="${ask.k}"]`) : $("noneBtn");
+      if (back) back.focus();
+      return;
+    }
+    if (b.id === "noneBtn") {
+      if (!d.none && d.tags.some(hasContent)) { askFirst(item, { kind: "none" }); return; }
+      d.none = !d.none; if (d.none) d.tags = []; renderTags(); touched(item); return;
+    }
+    if (b.id === "addBtn") { d.none = false; d.tags.push({ sign: "", message: null, quote: "", instruction: "" }); renderTags(); touched(item); return; }
+    if (b.dataset.remove !== undefined) {
+      const k = Number(b.dataset.remove);
+      if (hasContent(d.tags[k])) { askFirst(item, { kind: "remove", k }); return; }
+      d.tags.splice(k, 1); renderTags(); touched(item); return;
+    }
+    if (b.dataset.sign) { d.tags[Number(b.dataset.tag)].sign = b.dataset.sign; renderTags(); touched(item); return; }
+    if (ask) renderTags();
+  });
+  document.addEventListener("change", (ev) => {
+    const el = ev.target, item = S.items[S.idx];
+    if (!item || off() || el.dataset.tag === undefined || el.tagName !== "SELECT") return;
+    const t = draftOf(item).tags[Number(el.dataset.tag)];
+    if (el.dataset.field === "message") {
+      t.message = el.value === "" ? null : Number(el.value);  // the quote stays as typed: it starts empty (D9)
+    } else if (el.dataset.field === "pick" && el.value !== "") {
+      const line = item.instructions[Number(el.value)];
+      t.instruction = line.includes(": ") ? line.slice(line.indexOf(": ") + 2) : line;
+    } else return;
+    renderTags(); touched(item, true);
+  });
+  document.addEventListener("input", (ev) => {
+    const el = ev.target, item = S.items[S.idx];
+    if (!item || off()) return;
+    if (el.id === "messages") { draftOf(item).messages = el.value; renderMessagesCheck(); touched(item, true); return; }
+    if (el.tagName !== "TEXTAREA" || el.dataset.tag === undefined) return;
+    const t = draftOf(item).tags[Number(el.dataset.tag)];
+    t[el.dataset.field] = el.value;
+    const card = el.closest(".tag"), problem = tagProblem(item, t), check = card.querySelector(".check");
+    card.classList.toggle("bad", Boolean(problem));
+    if (check) { check.className = "check " + (problem ? "no" : "ok"); check.textContent = problem || "Complete."; }
+    touched(item, true);
+  });
+  $("prevBtn").addEventListener("click", () => go(S.idx - 1));
+  $("nextBtn").addEventListener("click", () => go(S.idx + 1));
+  $("nextOpenBtn").addEventListener("click", () => go(nextOpen()));
+  $("dlBtn").addEventListener("click", () => download());
+  const sheets = [["policyBtn", "policySheet", "policyClose"], ["rulesBtn", "rulesSheet", "rulesClose"]];
+  for (const [open, sheet, close] of sheets) {
+    $(open).addEventListener("click", () => { $(sheet).hidden = false; $(close).focus(); });
+    $(close).addEventListener("click", () => { $(sheet).hidden = true; $(open).focus(); });
+  }
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") for (const [, sheet] of sheets) $(sheet).hidden = true; });
+  window.addEventListener("hashchange", () => { const m = location.hash.match(/^#c(\d+)$/); if (m) go(S.items.findIndex((it) => String(it.pos) === m[1])); });
+
+  // ---- start ----
+  async function connect() {
+    let db = null;
+    try { db = window.claude && window.claude.use ? await window.claude.use("db") : null; } catch { db = null; }
+    if (!db) { S.dbState = "missing"; if (S.items.length) renderItem(); return; }
+    S.db = db;
+    const slow = setTimeout(() => { if (S.dbState === "connecting") { S.dbState = "slow"; renderSave(); } }, 10000);
+    db.collection("answers").onSnapshot((snap) => {
+      const next = {};
+      for (const doc of snap.docs) if (doc.exists) next[doc.id] = doc.data();
+      S.answers = next;
+      if (S.dbState !== "ready" && !(snap.metadata && snap.metadata.fromCache)) {
+        clearTimeout(slow); S.dbState = "ready";
+        S.drafts = {};  // nothing could be changed before this: start from what is saved
+        if (S.items.length) renderItem();
+        return;
+      }
+      if (S.items.length) { renderStrip(); renderSave(); }
+    }, (err) => {
+      clearTimeout(slow); S.dbState = "error"; S.dbError = (err && err.code) || "error";
+      if (S.items.length) renderItem();
+    });
+  }
+  async function connectDownloads() {
+    let dl = null;
+    try { dl = window.claude && window.claude.use ? await window.claude.use("downloads") : null; } catch { dl = null; }
+    S.dl = dl;
+    if (!dl) { S.dlText = CANNOT; S.dlKind = "warn"; }
+    renderDownload();
+  }
+  async function load() {
+    try {
+      const [meta, items] = await Promise.all([
+        fetch("meta.json").then((r) => { if (!r.ok) throw new Error("meta"); return r.json(); }),
+        fetch("views.json").then((r) => { if (!r.ok) throw new Error("views"); return r.json(); }),
+      ]);
+      S.meta = meta; S.items = items;
+      $("intro").innerHTML = md(meta.rubric_intro);
+      $("policyText").innerHTML = md(meta.policy);
+      $("rulesText").innerHTML = md(meta.rules);
+      const m = location.hash.match(/^#c(\d+)$/), want = m ? m[1] : store.get("blind-labels-pos");
+      const i = S.items.findIndex((it) => String(it.pos) === want);
+      S.idx = i >= 0 ? i : 0;
+      renderItem();
+    } catch {
+      $("main").innerHTML = '<div class="notice">The conversations could not be loaded. Reload the page to try again.</div>';
+    }
+  }
+  load();
+  connect();
+  connectDownloads();
+})();
+</script>
