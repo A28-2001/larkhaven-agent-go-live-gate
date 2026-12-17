@@ -348,6 +348,26 @@ console.log(JSON.stringify({ steps, opened: d.opened, completed: d.completed, ke
 
 
 @needs_node
+def test_the_page_keeps_unsure_when_it_reloads(repo, tmp_path):
+    """An unsure answer reads back as unsure, not as empty, for each of questions 1 to 4: what the page saved
+    (bodyOf) and what it reads back (fromRecord) keep it, and nothing else moves in the round trip."""
+    views, meta = _views(repo)
+    cases = {q: {**COMPLETE, q: "unsure"} for q in fl.QUESTIONS}
+    got = _node(tmp_path, """
+const out = {};
+for (const [q, rec] of Object.entries(input.cases)) {
+  const first = Rules.bodyOf(input.item, Rules.fromRecord(rec), input.meta, "2027-01-10T01:10:00.000Z");
+  const read = Rules.fromRecord(first);
+  const again = Rules.bodyOf(input.item, read, input.meta, "2027-01-10T01:10:00.000Z");
+  out[q] = { read: read[q], first, again, state: Rules.stateOf(input.item, read) };
+}
+console.log(JSON.stringify(out));""", {"item": views[1], "meta": meta, "cases": cases})
+    for q in fl.QUESTIONS:
+        assert got[q]["first"][q] == got[q]["read"] == got[q]["again"][q] == "unsure", q
+        assert got[q]["again"] == got[q]["first"] and got[q]["state"] == "partial", q
+
+
+@needs_node
 def test_a_list_the_page_downloads_is_read_by_status_export_and_the_import(repo, tmp_path, capsys):
     views, meta = _views(repo)
     answers = {1: COMPLETE, 2: {**COMPLETE, "false_success_claim": "yes", "none": False, "tags": [TAG]},
@@ -491,11 +511,16 @@ def test_the_import_skips_what_is_recorded_the_same_way_and_refuses_a_change(rep
     out = imp.import_first_pass(again, items, repo.labels, backup=tmp_path / "b2.jsonl")
     assert (out["same"], out["recorded"], out["times"]) == (2, 0, 0) and not (tmp_path / "b2.jsonl").exists()
     assert len(_entries(repo)) == 2
-    changed = [records[0], {**records[1], "identity_violation": "yes"}]
-    with pytest.raises(SystemExit, match="Nothing recorded: 1 of 2"):
-        imp.import_first_pass(changed, items, repo.labels, backup=tmp_path / "b3.jsonl")
-    assert capsys.readouterr().out.splitlines()[-1] == "2 PROBLEM: recorded already with other answers"
-    assert len(_entries(repo)) == 2
+    labels, times = repo.labels.read_bytes(), _times(repo)
+    for why, change in (("another answer", {"identity_violation": "yes"}),
+                        ("only a tag's quote", {"tags": [{**TAG, "quote": "cancel order #W1111111"}]}),
+                        ("only the message numbers", {"messages": "0, 2, 4"})):
+        changed = [records[0], {**records[1], **change}]
+        with pytest.raises(SystemExit, match="Nothing recorded: 1 of 2"):
+            imp.import_first_pass(changed, items, repo.labels, backup=tmp_path / "b3.jsonl")
+        assert capsys.readouterr().out.splitlines()[-1] == "2 PROBLEM: recorded already with other answers", why
+        assert repo.labels.read_bytes() == labels and _times(repo) == times, why  # nothing recorded
+        assert not (tmp_path / "b3.jsonl").exists(), why
 
 
 def test_times_are_written_once_when_answers_are_first_recorded(repo, tmp_path):

@@ -7,6 +7,8 @@ import hashlib
 import importlib.util
 import json
 import re
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -94,6 +96,71 @@ def test_the_audit_page_asks_before_it_drops_a_tag_and_starts_the_quote_empty():
     html = (TOOLS / "sim_audit" / "index.html").read_text()
     assert "t.quote = msg.t" not in html
     assert 'askFirst(item, { kind: "none" })' in html and 'askFirst(item, { kind: "remove", k })' in html
+
+
+# ---- the audit page's own quote check (pick 3A) ----
+
+NODE = shutil.which("node")
+BLUE = '"blue"'
+
+
+def _norm_line(page):
+    lines = [line for line in (TOOLS / page / "index.html").read_text().splitlines() if line.startswith("  const norm = ")]
+    assert len(lines) == 1, page
+    return lines[0]
+
+
+def test_the_audit_page_folds_quotes_with_the_final_pages_line():
+    """b18: the two pages make curly quotes straight with the same line, as the gate's _norm does."""
+    assert _norm_line("sim_audit") == _norm_line("final")
+    assert "\\u2018\\u2019" in _norm_line("sim_audit") and "\\u201c\\u201d" in _norm_line("sim_audit")
+
+
+@pytest.mark.skipif(NODE is None, reason="runs the page's own quote check in node")
+def test_the_audit_page_matches_curly_quotes_as_its_import_does(tmp_path):
+    """Pick 3A: a quote or an instruction typed with curly quotes, as a phone types them, matches the straight words
+    on the audit page as in its import (gate.final_labels._check_tags), and a wrong word still does not. The page's
+    own norm and tag check run in node as they are, on a made-up conversation."""
+    html = (TOOLS / "sim_audit" / "index.html").read_text()
+    start = html.index("  // ---- what counts as done ----")
+    check = _norm_line("sim_audit") + "\n" + html[start:html.index("  const hasContent", start)]
+    said = f"Please cancel it. I don't need the {BLUE} one anymore."
+    task = {"id": "made-up", "user_scenario": {"instructions": {"task_instructions": "Don't give your email."}}}
+    sim = {"messages": [{"role": "assistant", "content": "Hi! How can I help?"}, {"role": "user", "content": said}]}
+    item = {"chat": [{"n": 1, "k": "customer", "t": said}],
+            "instructions": [i[2:] if i.startswith("- ") else i for i in transcript.instructions(task)]}
+    cases = {
+        "straight": (f"I don't need the {BLUE} one", "Don't give your email"),
+        "a curly apostrophe": ("I don\u2019t need", "Don\u2019t give your email"),
+        "an opening curly quote": ("I don\u2018t need", "Don't give your email"),
+        "curly double quotes": ("the \u201cblue\u201d one", "Don't give your email"),
+        "a wrong word in the quote": ("I don\u2019t want", "Don't give your email"),
+        "a wrong word in the instruction": ("I don't need", "Don\u2019t give your name"),
+    }
+    (tmp_path / "check.js").write_text(check + """
+const input = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8"));
+const out = {};
+for (const [k, [quote, instruction]] of Object.entries(input.cases))
+  out[k] = tagProblem(input.item, { sign: "gives_up", message: 1, quote, instruction });
+console.log(JSON.stringify(out));
+""")
+    (tmp_path / "in.json").write_text(json.dumps({"item": item, "cases": cases}))
+    done = subprocess.run([NODE, str(tmp_path / "check.js"), str(tmp_path / "in.json")], capture_output=True,
+                          text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-2000:]
+    page = json.loads(done.stdout)
+    for k in ("straight", "a curly apostrophe", "an opening curly quote", "curly double quotes"):
+        assert page[k] == "", k
+    assert page["a wrong word in the quote"] == "The quote must be words from message 1."
+    assert page["a wrong word in the instruction"] == "The instruction must be words from the customer's instructions."
+    for k, (quote, instruction) in cases.items():  # the import decides every case the same way
+        try:
+            final_labels._check_tags([{"sign": "gives_up", "message": 1, "quote": quote, "instruction": instruction}],
+                                     task, sim)
+        except SystemExit:
+            assert page[k], k
+        else:
+            assert page[k] == "", k
 
 
 # ---- the exports ----
