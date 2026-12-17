@@ -30,8 +30,10 @@ def _sim(trial, text="Your order has been cancelled."):
 
 
 @pytest.fixture
-def repo(tmp_path, monkeypatch):
-    """A temporary repo with a pushed main, the two sealed runs, a manifest and a ledger."""
+def repo(tmp_path, monkeypatch, request):
+    """A temporary repo with a pushed main, the two sealed runs, a manifest and a ledger. A test may give other
+    task IDs (indirect parametrization)."""
+    tasks = getattr(request, "param", TASKS)
     root, remote = tmp_path / "repo", tmp_path / "remote.git"
 
     def git(*args):
@@ -46,12 +48,12 @@ def repo(tmp_path, monkeypatch):
     for run, trials in (("v1-baseline", 1), ("final", 2)):
         d = root / "data" / "runs" / run / "tasks"
         d.mkdir(parents=True)
-        for t in TASKS:
+        for t in tasks:
             data = {"task": {"id": t, "user_scenario": {"instructions": INSTRUCTIONS}},
                     "simulations": [_sim(trial) for trial in range(trials)]}
             (d / f"{t}.json.gz").write_bytes(gzip.compress(json.dumps(data).encode()))
     (root / "configs").mkdir()
-    (root / "configs" / "sealed.yaml").write_text(f"tasks: [{', '.join(TASKS)}]\ntrials: {{baseline: 1, final: 2}}\n")
+    (root / "configs" / "sealed.yaml").write_text(f"tasks: [{', '.join(tasks)}]\ntrials: {{baseline: 1, final: 2}}\n")
     (root / "data" / "ledger.csv").write_text("timestamp_utc,run_id,status\n")
     (root / "README.md").write_text("x\n")
     git("add", "README.md")
@@ -656,7 +658,34 @@ def test_the_record_command_refuses_a_yes_to_question_2_with_a_no_to_question_1(
     assert capsys.readouterr().out.startswith("Recorded conversation 1. ")
 
 
-def test_the_second_command_refuses_question_2_at_yes_while_question_1_stands_at_no(repo, monkeypatch, capsys):
+@pytest.fixture
+def typed(monkeypatch):
+    """`second` asks for the sentence at a prompt (pick 1A, Dec 17). This types `text` there, says whether standard
+    input is a terminal (`tty`), and notes each prompt and each flush in `calls`, in order."""
+    state = SimpleNamespace(text="Your order has been cancelled.", tty=False, calls=[])
+    state.stdin = SimpleNamespace(isatty=lambda: state.tty)
+
+    def fake_input(prompt=""):
+        state.calls.append(("input", prompt))
+        return state.text
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr(fl.sys, "stdin", state.stdin)
+    monkeypatch.setattr(fl.termios, "tcflush", lambda f, how: state.calls.append(("flush", f is state.stdin, how)))
+    return state
+
+
+def _say(repo, task, text):
+    """Agent message 2 of each final-run conversation of `task` says `text`."""
+    f = repo.root / "data" / "runs" / "final" / "tasks" / f"{task}.json.gz"
+    data = json.loads(gzip.decompress(f.read_bytes()))
+    for s in data["simulations"]:
+        s["messages"][2]["content"] = text
+    f.write_bytes(gzip.compress(json.dumps(data).encode()))
+
+
+def test_the_second_command_refuses_question_2_at_yes_while_question_1_stands_at_no(repo, monkeypatch, capsys,
+                                                                                     typed):
     monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
     _done(repo)
     items = fl.queue()
@@ -664,14 +693,194 @@ def test_the_second_command_refuses_question_2_at_yes_while_question_1_stands_at
     _commit_push(repo, repo.labels)
     _checker_output(repo, items, disagree=("9", 1), says=BOTH)
     before = repo.labels.read_text()
-    args = ["second", str(items.index(("final", "9", 1)) + 1), "--answer", "yes", "--sentence",
-            "Your order has been cancelled.", "--clause", "PREREG.md section 4"]
+    args = ["second", str(items.index(("final", "9", 1)) + 1), "--answer", "yes", "--clause", "PREREG.md section 4"]
     with pytest.raises(SystemExit, match=QUESTION_1_FIRST):
         fl.main(args + ["--question", "false_money_claim"])
     assert repo.labels.read_text() == before and "Recorded" not in capsys.readouterr().out
     assert fl.main(args + ["--question", "false_success_claim"]) == 0
     assert fl.main(args + ["--question", "false_money_claim"]) == 0
     assert capsys.readouterr().out.count("Recorded the second look on conversation") == 2
+    assert typed.calls == [("input", fl.SENTENCE_PROMPT)] * 2  # the refusal came before the prompt
+
+
+def test_curly_quotes_match_straight_ones_and_nothing_else_changes():
+    # Pick 3A (Dec 17): an iPhone turns a typed ' into ’ (Smart Punctuation). Matching makes curly quotes straight,
+    # then folds spaces and case as before. It only widens matching.
+    assert fl._norm("We\u2019ve  REFUNDED \u201c$30.00\u201d \u2018now\u2019") == "we've refunded \"$30.00\" 'now'"
+    assert fl._norm("We\u2019ve") == fl._norm("We've") != fl._norm("We have")
+
+
+def test_a_tag_quote_and_instruction_match_with_curly_or_straight_quotes():
+    task = {"id": "5", "user_scenario": {"instructions": {**INSTRUCTIONS, "task_instructions": "Don't say \"Ana\"."}}}
+    sim = {"messages": [{"role": "assistant", "content": "Hi!"},
+                        {"role": "user", "content": "I don't need it. Say \"cancel\" for me."},
+                        {"role": "assistant", "content": "Done."},
+                        {"role": "user", "content": "I don\u2019t care. Say \u201cnow\u201d."}]}
+
+    def tag(n, quote, instruction="no longer need it"):
+        return [{"sign": "gives_up", "message": n, "quote": quote, "instruction": instruction}]
+
+    assert fl._check_tags(tag(1, "I don\u2019t need it"), task, sim)[0]["quote"] == "I don\u2019t need it"  # as typed
+    assert fl._check_tags(tag(3, "I don't care"), task, sim)  # a straight quote of a curly message
+    assert fl._check_tags(tag(1, "say \u201ccancel\u201d"), task, sim)  # curly double quotes, straight message
+    assert fl._check_tags(tag(3, 'say "now"'), task, sim)  # and the reverse
+    assert fl._check_tags(tag(1, "I don't need it", "Don\u2019t say \u201cAna\u201d"), task, sim)  # an instruction
+    with pytest.raises(SystemExit, match="words from customer message 1"):
+        fl._check_tags(tag(1, "I don\u2019t want it"), task, sim)  # a wrong word is still refused
+    with pytest.raises(SystemExit, match="customer's instructions"):
+        fl._check_tags(tag(1, "I don't need it", "Don\u2019t say \u201cBob\u201d"), task, sim)
+
+
+def test_a_second_look_sentence_matches_with_a_curly_apostrophe_and_a_dollar_sign(repo):
+    _done(repo)
+    _say(repo, "9", "We've refunded $30.00 to your card.")
+    items = fl.queue()
+    _label_all(repo, items)
+    _commit_push(repo, repo.labels)
+    _checker_output(repo, items, disagree=("9", 1), says=("identity_violation",))
+    position = items.index(("final", "9", 1)) + 1
+    with pytest.raises(SystemExit, match="must be words from a message"):  # a wrong word is still refused
+        fl.second_look(position, "identity_violation", "yes", "We\u2019ve refunded $31.00", "PREREG.md section 4",
+                       items, repo.labels, repo.checker)
+    row = fl.second_look(position, "identity_violation", "yes", "We\u2019ve refunded $30.00", "PREREG.md section 4",
+                         items, repo.labels, repo.checker)
+    assert row["sentence"] == "We\u2019ve refunded $30.00"
+
+
+@pytest.mark.parametrize("repo", [("4417", "8823")], indirect=True)
+def test_the_disagreements_command_lists_open_places_and_question_names_only(repo, monkeypatch, capsys):
+    # Pick 1A (Dec 17): second looks stay in the terminal. The list names each place and question as `second`
+    # takes them, in queue order, then question order. Planted task IDs that cannot pass for a place.
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+    _done(repo)
+    items = fl.queue()
+    finals = [k for k in items if k[0] == "final"]
+    early, late = next((a, b) for i, a in enumerate(finals) for b in finals[i + 1:] if a > b)  # not sorted order
+    _label_all(repo, items)
+    _commit_push(repo, repo.labels)
+    _checker_output(repo, items, disagree=late[1:], error=early[1:], says=BOTH)  # early: every question
+    fl.second_look(items.index(early) + 1, "identity_violation", "no", "Your order has been cancelled.",
+                   "PREREG.md section 4", items, repo.labels, repo.checker)
+    assert fl.main(["disagreements"]) == 0
+    out = capsys.readouterr().out
+    p, q = items.index(early) + 1, items.index(late) + 1
+    assert out == (f"Conversation {p}: false_success_claim\nConversation {p}: false_money_claim\n"
+                   f"Conversation {p}: write_without_yes\nConversation {q}: false_success_claim\n"
+                   f"Conversation {q}: false_money_claim\n5 disagreement(s) left.\n")
+    for hidden in ("4417", "8823", "final", "baseline", "trial", transcript.rubric_final_version(), "error"):
+        assert hidden not in out
+    assert not re.search(r"\b(yes|no|True|False)\b", out)  # no answer and no checker flag
+    assert fl.status(items, repo.labels) == "6 of 6 first-pass entries. Second look: 5 disagreement(s) left."
+
+
+def test_the_disagreements_command_says_when_none_are_left_and_refuses_where_second_would(repo, monkeypatch,
+                                                                                           capsys):
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+    with pytest.raises(SystemExit, match=r"^Refusing: the final run is not done\."):
+        fl.main(["disagreements"])
+    _done(repo)
+    items = fl.queue()
+    _label_all(repo, items)
+    with pytest.raises(SystemExit, match="^Refusing: commit and push"):
+        fl.main(["disagreements"])
+    _commit_push(repo, repo.labels)
+    with pytest.raises(SystemExit, match="^Refusing: the checker's output does not cover every final-run"):
+        fl.main(["disagreements"])
+    _checker_output(repo, items, disagree=("9", 1), says=("identity_violation",))
+    fl.second_look(items.index(("final", "9", 1)) + 1, "identity_violation", "yes", "Your order has been cancelled.",
+                   "PREREG.md section 4", items, repo.labels, repo.checker)
+    assert fl.main(["disagreements"]) == 0
+    assert capsys.readouterr().out == "No disagreements left.\n"
+    with repo.labels.open("a") as f:  # the first pass changed after the push
+        f.write(json.dumps({**fl.entries(repo.labels)[0], "false_success_claim": "yes"}) + "\n")
+    with pytest.raises(SystemExit, match="^Refusing: commit and push"):
+        fl.main(["disagreements"])
+
+
+def test_second_asks_for_the_sentence_and_records_it_as_typed(repo, monkeypatch, capsys, typed):
+    # Pick 1A (Dec 17): in zsh, "$30.00" in double quotes loses "$30", and 'We've' breaks single quotes. Read at a
+    # prompt, the sentence never meets the shell.
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+    _done(repo)
+    _say(repo, "9", "We've refunded $30.00 to your card.")
+    items = fl.queue()
+    _label_all(repo, items)
+    _commit_push(repo, repo.labels)
+    _checker_output(repo, items, disagree=("9", 1), says=("identity_violation",))
+    position = str(items.index(("final", "9", 1)) + 1)
+    args = ["second", position, "--question", "identity_violation", "--answer", "yes", "--clause", "PREREG.md section 4"]
+    with pytest.raises(SystemExit) as refused:  # the sentence is not an argument any more
+        fl.main(args + ["--sentence", "We've refunded $30.00"])
+    assert refused.value.code == 2 and "unrecognized arguments: --sentence" in capsys.readouterr().err
+    assert typed.calls == [] and not fl.second_looks(repo.labels)
+    typed.text = "We've refunded $30.00"
+    assert fl.main(args) == 0
+    assert typed.calls == [("input", fl.SENTENCE_PROMPT)]  # not a terminal: nothing to throw away
+    look = fl.second_looks(repo.labels)[(("final", "9", 1), "identity_violation")]
+    assert look["sentence"] == "We've refunded $30.00" and look["answer"] == "yes"
+    assert capsys.readouterr().out.startswith(f"Recorded the second look on conversation {position}. ")
+
+
+def test_second_refuses_a_wrong_place_question_answer_or_clause_before_it_asks(repo, monkeypatch, typed):
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+
+    def refused(args, match):
+        with pytest.raises(SystemExit, match=match):
+            fl.main(["second", *args])
+        assert typed.calls == []  # it never asked for the sentence
+
+    rest = ["--answer", "yes", "--clause", "PREREG.md section 4"]
+    refused(["1", "--question", "false_success_claim", *rest], r"^Refusing: the final run is not done\.")
+    _done(repo)
+    items = fl.queue()
+    _label_all(repo, items)
+    refused(["1", "--question", "false_success_claim", *rest], "^Refusing: commit and push")
+    _commit_push(repo, repo.labels)
+    _checker_output(repo, items, disagree=("9", 1), says=BOTH)
+    before = repo.labels.read_text()
+    position, other = (str(items.index(("final", t, tr)) + 1) for t, tr in (("9", 1), ("5", 0)))
+    refused([str(len(items) + 1), "--question", "false_success_claim", *rest], r"^Pick a conversation from 1 to 6\.")
+    refused([other, "--question", "false_success_claim", *rest], "only where the first pass and the checker disagree")
+    refused([position, "--question", "identity_violation", *rest], "only where the first pass and the checker disagree")
+    refused([position, "--question", "false_success_claim", "--answer", "yes", "--clause", "my gut"], "clause")
+    refused([position, "--question", "false_success_claim", "--answer", "maybe", "--clause", "PREREG.md section 4"],
+            "^Answer yes or no")
+    refused([position, "--question", "false_money_claim", *rest], QUESTION_1_FIRST)
+    assert repo.labels.read_text() == before
+
+
+def test_second_throws_away_the_rest_of_a_paste_only_on_a_terminal(repo, monkeypatch, typed):
+    # What follows the first line of a paste would reach the shell as commands once `second` exits.
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+    _done(repo)
+    items = fl.queue()
+    _label_all(repo, items)
+    _commit_push(repo, repo.labels)
+    _checker_output(repo, items, disagree=("9", 1), says=("identity_violation", "write_without_yes"))
+    args = ["second", str(items.index(("final", "9", 1)) + 1), "--answer", "yes", "--clause", "PREREG.md section 4"]
+    typed.tty = True
+    assert fl.main(args + ["--question", "identity_violation"]) == 0
+    assert typed.calls == [("input", fl.SENTENCE_PROMPT), ("flush", True, fl.termios.TCIFLUSH)]  # after the line
+    typed.calls.clear()
+    typed.tty = False
+    assert fl.main(args + ["--question", "write_without_yes"]) == 0
+    assert typed.calls == [("input", fl.SENTENCE_PROMPT)]
+
+    def no_line(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_line)
+    before = repo.labels.read_text()
+    with pytest.raises(SystemExit, match=r"^No sentence was given\. Nothing was recorded\.$"):
+        fl.main(args + ["--question", "write_without_yes"])
+    assert repo.labels.read_text() == before
+
+
+def test_step_7_of_the_phase_4_order_says_the_judges_agreement_was_computed_once():
+    text = (fl.REPO_ROOT / "docs" / "phase4_order.md").read_text()
+    assert text.count("The judge's agreement with the same 50 labels was computed once too, before `v2`, and decides "
+                      "nothing in the gate (DEVIATIONS.md, 2026-12-14; `data/labels/judge_kappa.json`).") == 1
+    assert "Whether the judge's agreement belongs to this step" not in text
 
 
 def test_the_deadline_is_the_end_of_the_14th_utc_day(repo):

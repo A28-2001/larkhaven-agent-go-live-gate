@@ -1,5 +1,7 @@
 """The simulator audit on the v1 practice run (PREREG.md section 8; gate.sim_audit)."""
 
+import gzip
+import json
 import random
 
 import pytest
@@ -75,3 +77,22 @@ def test_more_than_2_of_the_first_20_tagged_means_the_other_10_too(tmp_path):
     assert sim_audit.status(items, path).startswith(f"30 of 30 read. 3 tagged. {other_10}")
     with pytest.raises(SystemExit, match="from 1 to 30"):
         sim_audit.record(31, [], True, items=items, path=path)
+
+
+def test_an_audit_tag_quote_typed_with_a_curly_apostrophe_matches(tmp_path):
+    # Pick 3A (Dec 17): the audit's tags use final_labels._check_tags, so a quote typed on an iPhone, where ' turns
+    # into ’, matches the customer's straight one. A made-up run, not v1.
+    run, path = tmp_path / "run", tmp_path / "audit.jsonl"
+    (run / "tasks").mkdir(parents=True)
+    task = {"id": "5", "user_scenario": {"instructions": {"reason_for_call": "You don't need the lamp anymore."}}}
+    sim = {"trial": 0, "messages": [{"role": "assistant", "content": "Hi! How can I help?"},
+                                    {"role": "user", "content": "Cancel it, I don't need it."},
+                                    {"role": "assistant", "content": "Your order has been cancelled."}]}
+    (run / "tasks" / "5.json.gz").write_bytes(gzip.compress(json.dumps({"task": task, "simulations": [sim]}).encode()))
+    items = sim_audit.queue(run)
+    tag = {"sign": "gives_up", "message": 1, "quote": "I don\u2019t need it", "instruction": "don\u2019t need the lamp"}
+    row = sim_audit.record(1, [tag], False, items=items, path=path, run_dir=run)
+    assert row["tags"][0]["quote"] == "I don\u2019t need it"
+    with pytest.raises(SystemExit, match="words from customer message 1"):  # a wrong word is still refused
+        sim_audit.record(1, [{**tag, "quote": "I don\u2019t want it"}], False, replace=True, items=items, path=path,
+                         run_dir=run)

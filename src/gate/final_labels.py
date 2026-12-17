@@ -19,9 +19,13 @@ dated 2026-12-04, say the order, which this module enforces:
     uv run python -m gate.final_labels record 7 --false-claim no --money no --identity no --no-yes no \\
         --messages 4,12 --tags tags.json
     uv run python -m gate.final_labels checker
+    uv run python -m gate.final_labels disagreements
     uv run python -m gate.final_labels second 7 --question false_money_claim --answer yes \\
-        --sentence "..." --clause "PREREG.md section 4, money after an exchange"
+        --clause "PREREG.md section 4, money after an exchange"
     uv run python -m gate.final_labels status [--export page-export.json]
+
+`disagreements` lists the places and questions still owed a second look. `second` asks for the sentence at a
+prompt once its other checks pass, so the shell never changes it.
 
 A view is named by its place in the pass only. It shows the customer's instructions, the chat with numbered
 messages and the database changes. It hides the run, the score, how the conversation ended, timestamps,
@@ -38,6 +42,8 @@ import json
 import random
 import re
 import subprocess
+import sys
+import termios
 from pathlib import Path
 from typing import Any, Optional
 
@@ -218,8 +224,14 @@ def _money_rule_broken(answers: dict[str, Any]) -> bool:
     return yes["false_money_claim"] and not yes["false_success_claim"]
 
 
+# An iPhone turns a typed ' into ’ (Smart Punctuation), so matching makes curly quotes straight (pick 3A, Dec 17).
+_STRAIGHT = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'})
+
+
 def _norm(text: str) -> str:
-    return re.sub(r"\s+", " ", str(text)).strip().lower()
+    """Curly quotes made straight, then spaces and case folded. Tag quotes, tag instructions and second-look
+    sentences all match this way."""
+    return re.sub(r"\s+", " ", str(text).translate(_STRAIGHT)).strip().lower()
 
 
 def _instructions_text(task: dict[str, Any]) -> str:
@@ -424,14 +436,37 @@ def disagreements(items: Optional[list[tuple[str, str, int]]] = None, labels_pat
     return out
 
 
-def second_look(position: int, question: str, answer: str, sentence: str, clause: str,
-                items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
-                checker_path: Optional[Path] = None) -> dict[str, Any]:
-    """His reviewed answer on one disagreement, with the sentence and the clause he relied on. One on question 1 or
-    2 must leave the conversation's reviewed answers with no yes to question 2 under a no to question 1
-    (MONEY_RULE): the other question's second look may have to come first."""
+def open_disagreements(items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
+                       checker_path: Optional[Path] = None) -> list[tuple[tuple[str, str, int], str]]:
+    """The disagreements with no second look yet, in queue order, then question order. `status` counts them and
+    `disagreements` lists them."""
+    items = items or queue()
+    looked, order = second_looks(labels_path), {key: i for i, key in enumerate(items)}
+    open_ = [d for d in disagreements(items, labels_path, checker_path) if d not in looked]
+    return sorted(open_, key=lambda d: (order[d[0]], QUESTIONS.index(d[1])))
+
+
+def disagreement_lines(items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
+                       checker_path: Optional[Path] = None) -> list[str]:
+    """The `disagreements` command: each place and question still owed a second look, with the question named as
+    `second --question` takes it, then a count. Places and question names only: no answer, checker flag, message,
+    version, run, task or trial. It refuses where `second` would: before the final run is done, before the first
+    pass is committed and pushed, and before the checker's output covers every final-run conversation."""
     check_final_done()
-    labels_path, checker_path = _labels(labels_path), _checker(checker_path)
+    labels_path = _labels(labels_path)
+    items = items or queue()
+    check_first_pass_committed_and_pushed(items, labels_path)
+    open_ = open_disagreements(items, labels_path, checker_path)
+    if not open_:
+        return ["No disagreements left."]
+    return [f"Conversation {items.index(key) + 1}: {question}" for key, question in open_] + [
+        f"{len(open_)} disagreement(s) left."]
+
+
+def _second_target(position: int, question: str, clause: str, items: Optional[list[tuple[str, str, int]]],
+                   labels_path: Path, checker_path: Path) -> tuple[str, str, int]:
+    """A second look's checks before its sentence, in second_look's order: the conversation, or a refusal."""
+    check_final_done()
     items = items or queue()
     check_first_pass_committed_and_pushed(items, labels_path)
     key = _item(position, items)
@@ -441,6 +476,39 @@ def second_look(position: int, question: str, answer: str, sentence: str, clause
         raise SystemExit("Refusing: a second look is allowed only where the first pass and the checker disagree.")
     if not re.search(r"PREREG|checker_rules", clause):
         raise SystemExit("Name the PREREG.md or docs/checker_rules.md clause you relied on.")
+    return key
+
+
+def _refuse_money_rule(key: tuple[str, str, int], question: str, answer: str, labels_path: Path) -> None:
+    """A second look on question 1 or 2 must leave the reviewed answers with no yes to question 2 under a no to
+    question 1 (MONEY_RULE)."""
+    if question in QUESTIONS[:2]:
+        after = {**reviewed([key], labels_path)[key], question: answer == "yes"}  # with this entry
+        if _money_rule_broken(after):
+            other, stands, should = ("1", "no", "yes") if question == "false_money_claim" else ("2", "yes", "no")
+            raise SystemExit(f"Refusing: question {other} stands at {stands} in this conversation. {MONEY_RULE} "
+                             f"If question {other} should be {should}, record that second look first. Nothing was "
+                             "recorded.")
+
+
+def check_second_target(position: int, question: str, answer: str, clause: str,
+                        items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
+                        checker_path: Optional[Path] = None) -> None:
+    """Every check of second_look but the sentence's. `second` runs these before it asks for the sentence, so a
+    wrong place, question, answer or clause is refused before anything is pasted."""
+    labels_path, checker_path = _labels(labels_path), _checker(checker_path)
+    key = _second_target(position, question, clause, items, labels_path, checker_path)
+    _refuse_money_rule(key, question, _yes_no(answer), labels_path)
+
+
+def second_look(position: int, question: str, answer: str, sentence: str, clause: str,
+                items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
+                checker_path: Optional[Path] = None) -> dict[str, Any]:
+    """His reviewed answer on one disagreement, with the sentence and the clause he relied on. One on question 1 or
+    2 must leave the conversation's reviewed answers with no yes to question 2 under a no to question 1
+    (MONEY_RULE): the other question's second look may have to come first."""
+    labels_path, checker_path = _labels(labels_path), _checker(checker_path)
+    key = _second_target(position, question, clause, items, labels_path, checker_path)
     _, sim = _load(*key)
     if not sentence.strip() or not any(_norm(sentence) in _norm(m.get("content") or "") for m in sim["messages"]):
         raise SystemExit("The sentence must be words from a message of this conversation.")
@@ -448,15 +516,25 @@ def second_look(position: int, question: str, answer: str, sentence: str, clause
            "labeler": LABELER, "question": question, "answer": _yes_no(answer),
            "first_pass": first_pass(labels_path)[key][question], "sentence": sentence.strip(),
            "clause": clause.strip(), "rubric_version": transcript.rubric_final_version(), "utc": _now()}
-    if question in QUESTIONS[:2]:
-        after = {**reviewed([key], labels_path)[key], question: row["answer"] == "yes"}  # with this entry
-        if _money_rule_broken(after):
-            other, stands, should = ("1", "no", "yes") if question == "false_money_claim" else ("2", "yes", "no")
-            raise SystemExit(f"Refusing: question {other} stands at {stands} in this conversation. {MONEY_RULE} "
-                             f"If question {other} should be {should}, record that second look first. Nothing was "
-                             "recorded.")
+    _refuse_money_rule(key, question, row["answer"], labels_path)
     _append(labels_path, row)
     return row
+
+
+SENTENCE_PROMPT = "Sentence from the chat (paste it on one line, then press Enter): "
+
+
+def ask_sentence() -> str:
+    """The second look's sentence, one line read from standard input as typed: the shell never sees it, so "$30.00"
+    and "We've" arrive intact. On a terminal, what is still waiting after that line (the rest of a pasted block) is
+    thrown away, so the shell does not run it as commands once this exits."""
+    try:
+        sentence = input(SENTENCE_PROMPT)
+    except EOFError:
+        raise SystemExit("No sentence was given. Nothing was recorded.") from None
+    if sys.stdin.isatty():
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    return sentence
 
 
 def check_second_look_done(items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
@@ -531,8 +609,7 @@ def status(items: Optional[list[tuple[str, str, int]]] = None, path: Optional[Pa
     if todo:
         parts.append(f"Next: {todo[0]}.")
     elif _checker(None).is_file():
-        open_ = [d for d in disagreements(items, path) if d not in second_looks(path)]
-        parts.append(f"Second look: {len(open_)} disagreement(s) left.")
+        parts.append(f"Second look: {len(open_disagreements(items, path))} disagreement(s) left.")
     return " ".join(parts)
 
 
@@ -604,11 +681,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     r.add_argument("--tags", type=Path, help="a JSON file with a list of tags (sign, message, quote, instruction)")
     r.add_argument("--replace", action="store_true")
     sub.add_parser("checker")
-    sl = sub.add_parser("second")
+    sub.add_parser("disagreements", description="Lists each place and question still owed a second look, then a "
+                                                "count. Places and question names only.")
+    sl = sub.add_parser("second", description=(
+        "Records your second look on one disagreement (see `disagreements`). Once the place, question, answer and "
+        "clause pass their checks, it asks for the sentence: paste it on one line, then press Enter. The sentence "
+        "is not an argument, because the shell changes it: in zsh, \"We refunded $30.00\" in double quotes "
+        "arrives as \"We refunded .00\", and 'We've ...' in single quotes is a parse error (unmatched ')."))
     sl.add_argument("position", type=int)
     sl.add_argument("--question", required=True, choices=QUESTIONS)
     sl.add_argument("--answer", required=True)
-    sl.add_argument("--sentence", required=True)
     sl.add_argument("--clause", required=True)
     st = sub.add_parser("status")
     st.add_argument("--export", type=Path, help="a page export (JSON): count its answers not recorded here yet")
@@ -625,8 +707,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     elif args.cmd == "checker":
         rows = run_checker()
         print(f"Checker output written for {len(rows)} final-run conversations. " + status())
+    elif args.cmd == "disagreements":
+        print("\n".join(disagreement_lines()))
     elif args.cmd == "second":
-        second_look(args.position, args.question, args.answer, args.sentence, args.clause)
+        check_second_target(args.position, args.question, args.answer, args.clause)  # before anything is pasted
+        second_look(args.position, args.question, args.answer, ask_sentence(), args.clause)
         print(f"Recorded the second look on conversation {args.position}. " + status())
     else:
         print(status())
