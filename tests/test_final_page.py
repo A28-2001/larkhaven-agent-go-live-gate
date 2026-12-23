@@ -368,6 +368,43 @@ console.log(JSON.stringify(out));""", {"item": views[1], "meta": meta, "cases": 
 
 
 @needs_node
+def test_the_gate_counts_a_record_complete_exactly_as_the_page_does(repo, tmp_path):
+    """Critique 7, #D4, #CL8: `status --export` counts a record complete with gate.final_labels.page_left, which must
+    say what the page's own left() says: the same number of parts left, for every record here."""
+    views, _ = _views(repo)
+    task, sim = fl._load(*fl.queue()[0])
+    c = COMPLETE
+    cases = [c, {**c, "messages": ""}, {**c, "messages": "none"}, {**c, "messages": " 0, 2 ,4 "},
+             {**c, "messages": "NONE"}, {**c, "messages": "1"}, {**c, "messages": "3"}, {**c, "messages": "4 x"},
+             {**c, "messages": "+4"}, {**c, "messages": "4.0"}, {**c, "messages": 4},
+             {**c, "none": False}, {**c, "none": False, "tags": [TAG]},
+             {**c, "none": False, "tags": [{**TAG, "quote": "I want it"}]},
+             {**c, "none": False, "tags": [{**TAG, "message": 5}]},
+             {**c, "none": False, "tags": [{**TAG, "message": "1"}]},
+             {**c, "none": False, "tags": [{**TAG, "instruction": "Be rude."}]},
+             {**c, "none": False, "tags": [{**TAG, "sign": ""}]},
+             {**c, "none": False, "tags": [TAG, {**TAG, "quote": ""}]}, {**c, "none": True, "tags": [TAG]},
+             {**c, "false_money_claim": "yes"}, {**c, "false_success_claim": "yes", "false_money_claim": "yes"},
+             {**c, "identity_violation": "unsure"}, {**c, "write_without_yes": "Yes"}, {**c, "write_without_yes": True},
+             {**c, "false_success_claim": "", "false_money_claim": "yes", "messages": ""}, {}, {"messages": "4", "none": True},
+             # D6: the page and `record` read a tag's sign and instruction differently, so these four follow the page
+             {**c, "none": False, "tags": [{**TAG, "sign": "rude"}]},  # 28: any sign picked
+             {**c, "none": False, "tags": [{**TAG, "instruction": "no longer need it. What the customer knows"}]},
+             {**c, "none": False, "tags": [{**TAG, "instruction": "- How the customer behaves: Don't give"}]},
+             {**c, "none": False, "tags": [{**TAG, "message": 1.0}]}]  # 31: 1 on the page
+    got = _node(tmp_path, """
+console.log(JSON.stringify(input.cases.map((rec) => Rules.left(input.item, Rules.fromRecord(rec)).length)));""",
+                {"item": views[1], "cases": cases})
+    gate = [len(fl.page_left(rec, task, sim)) for rec in cases]
+    assert got == gate
+    assert [i for i, n in enumerate(gate) if n == 0] == [0, 2, 3, 4, 12, 19, 21, 28, 29, 31]  # complete: 10 of 32
+    for k in (28, 29):  # the page takes these tags and `record` refuses them: the import names them (b20)
+        with pytest.raises(SystemExit):
+            fl._check_tags(cases[k]["tags"], task, sim)
+    fl._check_tags(cases[30]["tags"], task, sim)  # and `record` takes this one, which the page leaves open
+
+
+@needs_node
 def test_a_list_the_page_downloads_is_read_by_status_export_and_the_import(repo, tmp_path, capsys):
     views, meta = _views(repo)
     answers = {1: COMPLETE, 2: {**COMPLETE, "false_success_claim": "yes", "none": False, "tags": [TAG]},
@@ -383,13 +420,13 @@ console.log(JSON.stringify(list, null, 1));""", {"views": {str(k): v for k, v in
     pull = tmp_path / "larkhaven-answers.json"
     pull.write_text(json.dumps(got))
     items = fl.queue()
-    assert fl.export_status(pull, items, repo.labels) == ("Page export: 2 conversation(s) answered, 2 of them not "
+    assert fl.export_status(pull, items, repo.labels) == ("Page export: 2 conversation(s) complete, 2 of them not "
                                                          "recorded here yet.")
     records = page_docs.read_docs(pull, "f")
     out = imp.import_first_pass(records, items, repo.labels, check_only=True)
     assert (out["answered"], out["to_record"], out["later"]) == (2, 2, 2)
     imp.import_first_pass(records, items, repo.labels, backup=tmp_path / "backup.jsonl")
-    assert fl.export_status(pull, items, repo.labels).endswith("2 conversation(s) answered, 0 of them not recorded "
+    assert fl.export_status(pull, items, repo.labels).endswith("2 conversation(s) complete, 0 of them not recorded "
                                                                "here yet.")
     first = {e["position"]: e for e in _entries(repo)}
     assert first[2]["false_success_claim"] == "yes" and first[2]["tags"][0]["quote"] == TAG["quote"]

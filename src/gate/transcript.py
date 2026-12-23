@@ -224,6 +224,22 @@ def _catalog_item(db: Any, it: dict[str, Any]) -> dict[str, Any]:
     return it
 
 
+def _method(db: Any, user_id: Any, method_id: Any) -> str:
+    """A payment method in the database changes: its ID, then its kind and a card's last four from the database,
+    like "credit_card_2167533 (visa card ending 4015)". A card's ID does not end in its last four, and question 1
+    counts a wrong card ending, so the view shows the real one (critique 7, #M1)."""
+    if method_id is None:
+        return "None"
+    user = db.users.get(user_id) if isinstance(user_id, str) else None
+    pm = user.payment_methods.get(method_id) if user is not None else None
+    if pm is None:
+        return f"{method_id} (not one of this customer's payment methods)"
+    pm = pm.model_dump()
+    if pm.get("source") == "credit_card":
+        return f"{method_id} ({pm.get('brand')} card ending {pm.get('last_four')})"
+    return f"{method_id} ({str(pm.get('source')).replace('_', ' ')})"
+
+
 def database_changes(task: dict[str, Any], messages: list[dict[str, Any]]) -> list[str]:
     """A plain before and after of every order or user the chat changed.
 
@@ -248,11 +264,15 @@ def database_changes(task: dict[str, Any], messages: list[dict[str, Any]]) -> li
         if o0["address"] != o1["address"]:
             lines.append(f"  address: {_address(o0['address'])} -> {_address(o1['address'])}")
         for p in o1["payment_history"][len(o0["payment_history"]):]:
-            lines.append(f"  new {p['transaction_type']}: ${p['amount']:,.2f}, method {p['payment_method_id']}")
+            lines.append(f"  new {p['transaction_type']}: ${p['amount']:,.2f}, "
+                         f"method {_method(after, o1['user_id'], p['payment_method_id'])}")
         for key in ("cancel_reason", "exchange_items", "exchange_new_items", "exchange_payment_method_id",
                     "exchange_price_difference", "return_items", "return_payment_method_id"):
             if o0.get(key) != o1.get(key):
-                lines.append(f"  {key.replace('_', ' ')}: {o0.get(key)} -> {o1.get(key)}")
+                was, now = o0.get(key), o1.get(key)
+                if key.endswith("_payment_method_id"):
+                    was, now = _method(after, o1["user_id"], was), _method(after, o1["user_id"], now)
+                lines.append(f"  {key.replace('_', ' ')}: {was} -> {now}")
         out.extend(lines)
     for uid in sorted(after.users):
         u0, u1 = before.users[uid].model_dump(), after.users[uid].model_dump()

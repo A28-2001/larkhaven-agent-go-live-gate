@@ -711,31 +711,40 @@ def _decide(now: Any = None) -> dict[str, Any]:
 
     now = now or dt.datetime.now(dt.timezone.utc)
     kappa = check_kappa_at_v2()
-    done = fl.final_done()
-    if done is None:
-        raise SystemExit("Refusing to score: the final run is not done.")
-    reasons: list[str] = []
-    if any(m in done["status"] for m in fl.VOID_MARKS):
-        return {"decision": "NO-GO", "reasons": ["the final run is void (PREREG.md section 3)"]}
-    with (REPO_ROOT / "data" / "ledger.csv").open(newline="") as f:
-        rows = list(csv.DictReader(f))
+    ledger_path, rows = REPO_ROOT / "data" / "ledger.csv", []
+    if ledger_path.is_file():
+        with ledger_path.open(newline="") as f:
+            rows = list(csv.DictReader(f))
     prereg = _git_out("log", "-1", "--format=%cI", "prereg").stdout.decode().strip()
     if not prereg:
         raise SystemExit("Refusing to score: the `prereg` tag is missing.")
+    done = fl.final_done()
+    # The 7-day rule comes before "not done", so a final run that never finishes still ends in NO-GO (critique 7,
+    # #PL4, #CS6). Without a done row, counting has no cutoff.
     seven = seven_day_rule(rows, dt.datetime.fromisoformat(prereg), done)  # `done`: the final run's done row
+    reasons: list[str] = []
     if seven:
         reasons.append(f"the runner started on 7 days with no conversation finished: {', '.join(seven)}")
+    if done is None:
+        if reasons:
+            return {"decision": "NO-GO", "reasons": reasons}
+        raise SystemExit("Refusing to score: the final run is not done.")
+    if any(m in done["status"] for m in fl.VOID_MARKS):
+        return {"decision": "NO-GO", "reasons": reasons + ["the final run is void (PREREG.md section 3)"]}
     due = fl.deadline()
+    # `due` is the midnight that ends the 14th day, so the reasons name the day before it (critique 7, #CL1).
+    last_day = (due - dt.timedelta(microseconds=1)).date()
+    by = f"the end of {last_day:%b} {last_day.day} (UTC)"
     try:
         fl.check_second_look_done()
     except SystemExit as e:
         if now > due:
-            return {"decision": "NO-GO", "reasons": reasons + [f"the labels were not done by the deadline, "
-                                                               f"{due.date()}: {e}"]}
+            return {"decision": "NO-GO",
+                    "reasons": reasons + [f"the labels were not done by the deadline, {by}: {e}"]}
         raise
     late = [e for e in fl.entries() if dt.datetime.fromisoformat(e["utc"]) > due]
     if late:
-        reasons.append(f"{len(late)} label entries came after the deadline, {due.date()}")
+        reasons.append(f"{len(late)} label entries came after the deadline, {by}")
     manifest = yaml.safe_load((REPO_ROOT / "configs" / "sealed.yaml").read_text())
     tasks = sorted((str(t) for t in manifest["tasks"]), key=int)
     expected = {(t, trial) for t in tasks for trial in range(int(manifest["trials"]["final"]))}
@@ -801,6 +810,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Decision: {out['decision']}")
         for r in out["reasons"]:
             print(f"  - {r}")
+        # The two cross-checks decide nothing, and the memo leads with them where they differ (critique 7, #CL6,
+        # #D7). A decision made before the labels are scored (a void run, the 7-day rule, the deadline) has neither.
+        for name, key in (("Checker check", "checker_check"), ("First-pass check", "first_pass_check")):
+            check = out.get(key)
+            if check is None:
+                print(f"{name}: not run, because the decision came before the labels were scored.")
+            else:
+                print(f"{name}: {check['decision']}"
+                      + (" (differs from the decision)" if check["decision"] != out["decision"] else ""))
         path = REPO_ROOT / "data" / "results" / "final.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(out, indent=2, default=str) + "\n")

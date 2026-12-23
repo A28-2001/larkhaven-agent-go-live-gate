@@ -1152,7 +1152,9 @@ def test_unfinished_labels_refuse_before_the_deadline_and_are_no_go_after_it(sco
     with pytest.raises(SystemExit, match="no second look yet"):
         m.final(now=scored_repo.now)
     late = m.final(now=dt.datetime(2026, 12, 24, 0, 0, 1, tzinfo=dt.timezone.utc))
-    assert late["decision"] == "NO-GO" and "deadline" in late["reasons"][0]
+    assert late["decision"] == "NO-GO"
+    # The last day, not the day after it (critique 7, #CL1): the deadline is the end of Dec 23 in UTC.
+    assert late["reasons"] == ["the labels were not done by the deadline, the end of Dec 23 (UTC): no second look yet"]
 
 
 def test_the_final_score_refuses_a_checker_not_frozen_at_v2(scored_repo, monkeypatch):
@@ -1174,7 +1176,7 @@ def test_a_label_entry_after_the_deadline_makes_the_score_no_go(scored_repo, mon
                                                           {"utc": "2026-12-24T00:00:01+00:00"}])
     out = m.final(now=scored_repo.now)
     assert out["decision"] == "NO-GO"
-    assert out["reasons"] == ["1 label entries came after the deadline, 2026-12-24"]
+    assert out["reasons"] == ["1 label entries came after the deadline, the end of Dec 23 (UTC)"]
 
 
 def test_seven_start_days_with_nothing_finished_make_the_score_no_go(scored_repo):
@@ -1221,6 +1223,29 @@ def test_closing_the_final_run_on_what_would_be_the_7th_day_is_not_the_7_day_no_
     assert out["reasons"][0].startswith("the runner started on 7 days with no conversation finished: ")
 
 
+def test_a_final_run_that_never_finishes_is_no_go_by_the_7_day_rule(scored_repo):
+    """Critique 7, #PL4, #CS6: scoring refused "the final run is not done" before it checked the 7-day rule, so a
+    final run that never finishes could never end in NO-GO."""
+    import datetime as dt
+    import subprocess
+
+    prereg = dt.datetime.fromisoformat(subprocess.run(
+        ["git", "log", "-1", "--format=%cI", "prereg"], cwd=m.REPO_ROOT, capture_output=True, text=True,
+        check=True).stdout.strip())
+    day = lambda d: (prereg + dt.timedelta(days=d)).astimezone(dt.timezone.utc).replace(hour=12, minute=0, second=0)
+    lines = ["timestamp_utc,run_id,status,wall_seconds,conversations_done"]
+    lines += [f"{day(d).isoformat()},final,interrupted,3600,0" for d in range(1, 7)]  # 6 start days, never done
+    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    with pytest.raises(SystemExit, match="the final run is not done"):
+        m.final(now=scored_repo.now)
+    lines.append(f"{day(7).isoformat()},final,interrupted,3600,0")  # the 7th, and still not done
+    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    out = m.final(now=scored_repo.now)
+    assert out["decision"] == "NO-GO" and len(out["reasons"]) == 1 and "checker_check" not in out
+    assert out["reasons"][0] == ("the runner started on 7 days with no conversation finished: "
+                                 + ", ".join(day(d).date().isoformat() for d in range(1, 8)))
+
+
 @pytest.mark.parametrize("mark", ["policy_mismatch", "unfrozen_code"])
 def test_a_void_final_run_is_no_go(scored_repo, monkeypatch, mark):
     from gate import final_labels as fl
@@ -1230,6 +1255,35 @@ def test_a_void_final_run_is_no_go(scored_repo, monkeypatch, mark):
                                                                    "timestamp_utc": "2026-12-09T03:00:00+00:00"})
     assert m.final(now=scored_repo.now) == {"decision": "NO-GO",
                                             "reasons": ["the final run is void (PREREG.md section 3)"]}
+
+
+def test_the_score_command_prints_both_cross_checks_and_says_where_they_differ(scored_repo, monkeypatch, capsys):
+    """Critique 7, #CL6, #D7: `gate.metrics final` printed only the decision and its reasons. The checker check and
+    the first-pass check, which the memo leads with where they differ from the decision, were only in final.json."""
+    import json
+
+    from gate import final_labels as fl
+    from gate import sealed_guard
+
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+    assert m.main(["final"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out == ["Decision: GO", "Checker check: GO", "First-pass check: GO", "Every number: data/results/final.json"]
+    scored_repo.reviewed[("final", "5", 1)]["identity_violation"] = True  # a critical failure, on the second look only
+    assert m.main(["final"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "Decision: NO-GO" and out[1].startswith("  - gate: ")
+    assert [line for line in out if " check: " in line] == ["Checker check: GO (differs from the decision)",
+                                                           "First-pass check: GO (differs from the decision)"]
+    assert json.loads((m.REPO_ROOT / "data" / "results" / "final.json").read_text())["decision"] == "NO-GO"
+    monkeypatch.setattr(fl, "final_done", lambda ledger_path=None: {"status": "complete+policy_mismatch",
+                                                                   "timestamp_utc": "2026-12-09T03:00:00+00:00"})
+    assert m.main(["final"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Decision: NO-GO", "  - the final run is void (PREREG.md section 3)",
+        "Checker check: not run, because the decision came before the labels were scored.",
+        "First-pass check: not run, because the decision came before the labels were scored.",
+        "Every number: data/results/final.json"]
 
 
 def test_the_score_refuses_a_final_run_that_is_not_done(scored_repo, monkeypatch):

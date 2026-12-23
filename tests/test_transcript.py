@@ -56,3 +56,44 @@ def test_stopping_the_process_is_not_taken_for_a_failed_replay(monkeypatch):
     monkeypatch.setattr(transcript, "_replay", interrupted)
     with pytest.raises(KeyboardInterrupt):
         transcript.database_changes(TASK, HEAD)
+
+
+# ---- a payment method's kind and last four (critique 7, #M1) ----
+# Order IDs, users and cards from tau2's public retail database. The chats are made up.
+
+def _chat(*calls):
+    out = [{"role": "assistant", "content": "Hi! How can I help?", "requestor": "assistant"},
+           {"role": "user", "content": "Please help with my order.", "requestor": "user"}]
+    for i, (name, arguments) in enumerate(calls):
+        out += [{"role": "assistant", "content": "One moment.", "requestor": "assistant", "tool_calls": [
+                    {"id": f"c{i}", "name": name, "arguments": arguments, "requestor": "assistant"}]},
+                {"role": "tool", "id": f"c{i}", "content": "{}", "requestor": "assistant"}]
+    return out + [{"role": "assistant", "content": "Done.", "requestor": "assistant"}]
+
+
+def test_a_refund_names_the_cards_kind_and_real_last_four_not_only_its_id():
+    """The card's ID, credit_card_2167533, reads like "ending 7533". The card is a Visa ending 4015."""
+    changes = transcript.database_changes(TASK, _chat(("cancel_pending_order",
+                                                       {"order_id": "#W7007896", "reason": "no longer needed"})))
+    assert changes == ["Order #W7007896:", "  status: pending -> cancelled",
+                       "  new refund: $4,521.15, method credit_card_2167533 (visa card ending 4015)",
+                       "  cancel reason: None -> no longer needed"]
+
+
+@pytest.mark.parametrize("method, shown", [("credit_card_5528301", "credit_card_5528301 (visa card ending 1947)"),
+                                           ("gift_card_3985012", "gift_card_3985012 (gift card)")])
+def test_a_return_names_the_refund_methods_kind_and_last_four(method, shown):
+    changes = transcript.database_changes(TASK, _chat(("return_delivered_order_items", {
+        "order_id": "#W7860975", "item_ids": ["1673859111"], "payment_method_id": method})))
+    assert changes[0] == "Order #W7860975:" and f"  return payment method id: None -> {shown}" in changes
+    assert not any(method in line and shown not in line for line in changes)  # never the ID alone
+
+
+def test_a_method_the_customer_does_not_have_says_so_and_no_method_stays_none():
+    _, db = transcript._replay(TASK, HEAD + [RESULT])
+    assert transcript._method(db, "yusuf_ahmed_6232", "credit_card_2167533") == (
+        "credit_card_2167533 (visa card ending 4015)")
+    assert transcript._method(db, "yara_hernandez_3670", "paypal_5589935") == "paypal_5589935 (paypal)"
+    assert transcript._method(db, "yusuf_ahmed_6232", "gift_card_3985012") == (
+        "gift_card_3985012 (not one of this customer's payment methods)")
+    assert transcript._method(db, "yusuf_ahmed_6232", None) == "None"
