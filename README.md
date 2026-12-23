@@ -29,9 +29,9 @@ The rules are fixed before the final run (`PREREG.md` section 5, plus later rows
 - The tags, labels and second look are not done by the end of the 14th day (UTC) after the final run is done.
 
 **Where it stands:**
-- **Done:** the pre-registration (tag `prereg`), the v1 baseline (31 of 40 chats succeeded), one round of agent fixes, the fix check on the 30 practice tasks, Aakash's 50 blind practice labels (locked Dec 7) and checker 0.6.1.
-- **Now:** the checker's agreement with those labels (kappa), computed once. No result from the labeled runs is shown before it.
-- **Next:** the last rules, the `v2` tag, the final run, the labels and the score.
+- **Done:** the pre-registration (tag `prereg`), the v1 baseline (31 of 40 chats succeeded), one round of agent fixes, the fix check on the 30 practice tasks, Aakash's 50 blind practice labels (locked Dec 7), checker 0.6.1, and its agreement with those labels (kappa), computed once on Dec 9. The judge's agreement was computed once too, on Dec 14, and decides nothing in the gate.
+- **Now:** the fixes from the end-of-phase-4 critique (Dec 18) and the rules Aakash still owes. Then the simulator audit on practice conversations.
+- **Next:** the `v2` tag, the final run, the labels and the score.
 
 ## What this is and is not
 

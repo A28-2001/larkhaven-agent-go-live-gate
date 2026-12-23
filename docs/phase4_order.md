@@ -1,6 +1,6 @@
 # Phase 4 order
 
-The order of the last steps before the final run (SPEC.md section 12, phase 4; Dec 2 critique, #7). Written on Dec 4, 2026, before the fix check. Updated on Dec 5, 2026, after the end-of-phase-4 critique (critique 3, #PL3).
+The order of the last steps before the final run (SPEC.md section 12, phase 4; Dec 2 critique, #7). Written on Dec 4, 2026, before the fix check. Updated on Dec 5, 2026, after the end-of-phase-4 critique (critique 3, #PL3). Steps 8 and 9 updated on Dec 18, 2026 (critique 7, #PL3 and #PL5).
 
 The steps are in the order their gates open. Work for a later step may be built early: five commits (`1983a59` to `469dadf`: owed rules, checker 0.3, the final scoring step and the final-run label form) landed while the fix check ran. A gate never opens early:
 - no fix before its rules (step 1);
@@ -28,5 +28,6 @@ The steps are in the order their gates open. Work for a later step may be built 
    - The final-run label form.
    - `docs/simulator_tagging.md`.
    - Every rule Aakash still owes, except the read of the checker calls, which is in step 6.
+   - The simulator audit (PREREG.md section 8, `gate.sim_audit`), the tagging rules' one dry run on practice conversations. It records the rules' fingerprint, so it comes after any change to the tagging rules (critique 7, #PL3).
    - The fix check's largest agent request must be at most 14,400 tokens, 90% of Gemma's 16,000 a minute (phase 3 critique, m4).
-9. **`v2`.** Tagged after the end-of-phase critique of a frozen copy, on Aakash's go. The final run is launched only on his go.
+9. **`v2`.** Tagged after the end-of-phase critique of a frozen copy, on Aakash's go. The final run is launched only on his go. Before the launch, go through `docs/launch_checklist.md` (critique 7, #PL5).
