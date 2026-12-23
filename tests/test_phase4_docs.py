@@ -1,6 +1,6 @@
-"""The phase 4 docs that critique 7 asked to bring up to date (#PL3, #PL5, #OC5, #CL10). No gate code reads them,
-so these tests hold their words: the simulator audit's place before `v2`, the README's "Where it stands", and the
-launch checklist."""
+"""The phase 4 docs that critique 7 asked to bring up to date (#PL3, #PL5, #OC5, #CL10, #CL5, #M1). No gate code
+reads their words, so these tests hold them: the simulator audit's place before `v2`, the README's "Where it stands",
+the launch checklist, the rules page's calls, and the view edits after kappa."""
 
 import re
 
@@ -9,6 +9,7 @@ from gate.models import REPO_ROOT
 ORDER = (REPO_ROOT / "docs" / "phase4_order.md").read_text()
 README = (REPO_ROOT / "README.md").read_text()
 CHECKLIST_PATH = REPO_ROOT / "docs" / "launch_checklist.md"
+RULES = (REPO_ROOT / "docs" / "checker_rules.md").read_text()
 
 
 def _step(n: int) -> str:
@@ -80,6 +81,36 @@ def test_the_checklist_points_at_what_is_there():
 
 
 def test_the_new_words_are_plain():
-    for text in (CHECKLIST_PATH.read_text(), _step(8), _step(9), README.split("**Where it stands:**", 1)[1]):
+    for text in (CHECKLIST_PATH.read_text(), _step(5), _step(6), _step(8), _step(9),
+                 README.split("**Where it stands:**", 1)[1], RULES):
         assert "\u2014" not in text and "\u2013" not in text
-        assert not re.search(r"\b(he|his|him|she|her|hers)\b", text, re.I)  # name Aakash, or say "you"
+        # Name Aakash, or say "you". A quoted chat line, such as the rules page's "OK, she agrees.", is left alone.
+        assert not re.search(r"\b(he|his|him|she|her|hers)\b", re.sub(r'"[^"\n]*"', '""', text), re.I)
+
+
+def test_the_rules_page_says_its_calls_were_shown_before_kappa():
+    """Critique 7, #CL5: the page asked for a yes or no on each call before kappa, and none was given. It now says
+    the calls were shown on Dec 8 and stand, and that a call Aakash disagrees with later goes in the memo. The table
+    stays as it was, its "Your question" column included."""
+    lines = RULES.splitlines()
+    heading = lines.index("## Calls shown before kappa")
+    assert lines[heading + 2] == (
+        "Each is a judgment where PREREG.md is silent. They were shown to Aakash on Dec 8, before kappa, and not "
+        "answered, so each call stands as the checker makes it. The checker can't change after kappa, so a call "
+        "Aakash disagrees with later goes in the memo (critique 7, #CL5).")
+    assert lines[heading + 4] == "| Call | What the checker does | Your question |"
+    assert "So the calls below were shown to Aakash before kappa, not before `v2` (critique 4, #R7)." in RULES
+    for old in ("Calls that need your yes or no", 'A "no" means a change before kappa.', "reads the calls below"):
+        assert old not in RULES, old
+    item_18 = next(line for line in lines if line.startswith("18. "))
+    assert "for Aakash's second look" in RULES
+    assert "gets Aakash's second look" in item_18 and "keeps Aakash's label for it" in item_18
+
+
+def test_steps_5_and_6_name_aakash_and_the_view_edits_after_kappa():
+    """Critique 7, #M1: two view edits came after kappa. Step 6 now ends by naming them and saying why kappa did
+    not move."""
+    assert "until Aakash has labeled positions 16 to 50" in _step(5)
+    assert _step(6).rstrip().endswith(
+        "Two view edits came after kappa: the Dec 14 crash fix and the card's kind and last four (critique 7, #M1). "
+        "The checker's verdicts never use the view, so kappa did not move.")
