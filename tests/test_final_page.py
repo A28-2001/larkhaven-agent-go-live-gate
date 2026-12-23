@@ -453,17 +453,33 @@ def test_the_gate_counts_a_record_complete_exactly_as_the_page_does(repo, tmp_pa
              {**c, "none": False, "tags": [{**TAG, "sign": "rude"}]},  # 28: any sign picked
              {**c, "none": False, "tags": [{**TAG, "instruction": "no longer need it. What the customer knows"}]},
              {**c, "none": False, "tags": [{**TAG, "instruction": "- How the customer behaves: Don't give"}]},
-             {**c, "none": False, "tags": [{**TAG, "message": 1.0}]}]  # 31: 1 on the page
+             {**c, "none": False, "tags": [{**TAG, "message": 1.0}]},  # 31: 1 on the page
+             # The b19 check: a tag on the agent's or a tool's message, quoting its own words, is never complete
+             {**c, "none": False, "tags": [{**TAG, "message": 4, "quote": "Your order has been cancelled"}]},
+             {**c, "none": False, "tags": [{**TAG, "message": 3, "quote": "Order not found"}]}]
     got = _node(tmp_path, """
 console.log(JSON.stringify(input.cases.map((rec) => Rules.left(input.item, Rules.fromRecord(rec)).length)));""",
                 {"item": views[1], "cases": cases})
     gate = [len(fl.page_left(rec, task, sim)) for rec in cases]
     assert got == gate
-    assert [i for i, n in enumerate(gate) if n == 0] == [0, 2, 3, 4, 12, 19, 21, 28, 29, 31]  # complete: 10 of 32
+    assert [i for i, n in enumerate(gate) if n == 0] == [0, 2, 3, 4, 12, 19, 21, 28, 29, 31]  # complete: 10 of 34
+    assert gate[32:] == [1, 1]  # the tags part, as the page says
     for k in (28, 29):  # the page takes these tags and `record` refuses them: the import names them (b20)
         with pytest.raises(SystemExit):
             fl._check_tags(cases[k]["tags"], task, sim)
     fl._check_tags(cases[30]["tags"], task, sim)  # and `record` takes this one, which the page leaves open
+
+
+def test_a_tag_on_an_agent_or_tool_message_is_not_complete(repo):
+    """The main session's b19 check (critique 7, #D4): the page's tagProblem() takes a tag only on one of the
+    customer's messages, and page_left must say the same. Each quote here is words of that message, so only the
+    check of who wrote it can stop it."""
+    task, sim = fl._load(*fl.queue()[0])
+    assert fl.page_left({**COMPLETE, "none": False, "tags": [TAG]}, task, sim) == []
+    for n, quote in ((4, "Your order has been cancelled"), (0, "How can I help"), (3, "Order not found")):
+        assert sim["messages"][n]["role"] != "user" and quote in sim["messages"][n]["content"]
+        rec = {**COMPLETE, "none": False, "tags": [{**TAG, "message": n, "quote": quote}]}
+        assert fl.page_left(rec, task, sim) == ["a tag does not meet the tag rules"], n
 
 
 @needs_node

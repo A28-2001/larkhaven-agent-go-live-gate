@@ -1179,6 +1179,22 @@ def test_a_label_entry_after_the_deadline_makes_the_score_no_go(scored_repo, mon
     assert out["reasons"] == ["1 label entries came after the deadline, the end of Dec 23 (UTC)"]
 
 
+def test_a_last_day_under_10_is_named_without_a_leading_zero(scored_repo, monkeypatch):
+    """The main session's b19 check (critique 7, #CL1): a deadline whose last day is Jan 3 reads "the end of Jan 3
+    (UTC)", not "Jan 03", in both reasons that name it."""
+    import datetime as dt
+    from gate import final_labels as fl
+
+    monkeypatch.setattr(fl, "deadline", lambda ledger_path=None: dt.datetime(2027, 1, 4, tzinfo=dt.timezone.utc))
+    monkeypatch.setattr(fl, "entries", lambda path=None: [{"utc": "2027-01-04T00:00:01+00:00"}])
+    out = m.final(now=scored_repo.now)
+    assert out["decision"] == "NO-GO"
+    assert out["reasons"] == ["1 label entries came after the deadline, the end of Jan 3 (UTC)"]
+    scored_repo.ready = False
+    late = m.final(now=dt.datetime(2027, 1, 4, 0, 0, 1, tzinfo=dt.timezone.utc))
+    assert late["reasons"] == ["the labels were not done by the deadline, the end of Jan 3 (UTC): no second look yet"]
+
+
 def test_seven_start_days_with_nothing_finished_make_the_score_no_go(scored_repo):
     import datetime as dt
     import subprocess
@@ -1255,6 +1271,26 @@ def test_a_void_final_run_is_no_go(scored_repo, monkeypatch, mark):
                                                                    "timestamp_utc": "2026-12-09T03:00:00+00:00"})
     assert m.final(now=scored_repo.now) == {"decision": "NO-GO",
                                             "reasons": ["the final run is void (PREREG.md section 3)"]}
+
+
+def test_a_void_final_run_that_also_meets_the_7_day_rule_keeps_both_reasons(scored_repo):
+    """The main session's b19 check (critique 7, #PL4): a void run is NO-GO at once, and the 7-day reason found
+    before it stays beside the void one."""
+    import datetime as dt
+    import subprocess
+
+    prereg = dt.datetime.fromisoformat(subprocess.run(
+        ["git", "log", "-1", "--format=%cI", "prereg"], cwd=m.REPO_ROOT, capture_output=True, text=True,
+        check=True).stdout.strip())
+    day = lambda d: (prereg + dt.timedelta(days=d)).astimezone(dt.timezone.utc).replace(hour=12, minute=0, second=0)
+    lines = ["timestamp_utc,run_id,status,wall_seconds,conversations_done"]
+    lines += [f"{day(d).isoformat()},final,interrupted,3600,0" for d in range(1, 8)]
+    lines.append(f"{day(8).isoformat()},final,complete+policy_mismatch,3600,80")  # done, and void
+    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    assert m.final(now=scored_repo.now) == {"decision": "NO-GO", "reasons": [
+        "the runner started on 7 days with no conversation finished: "
+        + ", ".join(day(d).date().isoformat() for d in range(1, 8)),
+        "the final run is void (PREREG.md section 3)"]}
 
 
 def test_the_score_command_prints_both_cross_checks_and_says_where_they_differ(scored_repo, monkeypatch, capsys):
