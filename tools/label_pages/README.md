@@ -9,10 +9,10 @@ The code of the phone pages Aakash labels and tags on, with the scripts that fee
   - `export.py`: writes the page's data, `views.json` and `meta.json`.
   - `import_answers.py`: checks pulled answers and records them with `gate.labels`.
 - `sim_audit/`: the simulator audit page (PREREG.md section 8).
-  - `index.html`: the page. "No sign" and "Remove" ask before they drop what a tag holds, and a quote starts empty (critique 3, D9). This fixed version is not published yet.
+  - `index.html`: the page. "No sign" and "Remove" ask before they drop what a tag holds, and a quote starts empty (critique 3, D9). Tagging waits until the saved tags load, as on the final page (critique 7, D5). This fixed version is not published yet.
   - `export.py` and `import_tags.py`, as above, with `gate.sim_audit`. The export writes the first 20. If more than 2 of them are tagged, the other 10 v1 practice conversations (positions 21 to 30) are read too (DEVIATIONS.md, 2026-12-13): `export.py OUT_DIR --with-other-10` writes all 30. The first 20 views stay the same, so their saved tags still match.
 - `final/`: the page for the first pass over the 120 sealed conversations (docs/labeling.md, "The final run"). Not published yet.
-  - `index.html`: the page. The answers come after the database changes, tool results show in full, and questions 1 to 4 each take yes, no or unsure, with "Clear". It asks before it drops what a tag holds.
+  - `index.html`: the page. The answers come after the database changes, tool results show in full, and questions 1 to 4 each take yes, no or unsure, with "Clear". It asks before it drops what a tag holds. A change saved on another device replaces what the page shows, unless a change here is not saved yet: then the page stops saving that conversation and asks for a reload (critique 7, D1). A failed save is tried again by itself, the header counts the ones not saved, and the download keeps working if the connection fails (D3).
   - `export.py`: writes `views.json` and `meta.json` from a blind copy of each sealed task file, made by an allow list (D6). It refuses before the final run is done.
   - `import_first_pass.py`: checks the page's records and records them with `gate.final_labels record`.
 - `blind_guard.py`: the check each export runs before it writes a file.
@@ -43,13 +43,19 @@ The same steps, with these differences.
 2. **Publish** with two capabilities and nothing else: `db`, one document per conversation in `answers` (f01 to f120), and `downloads`, for the "Download my answers" button.
 3. **Answer.** A conversation is complete when questions 1 to 4 are yes or no, question 5 has message numbers or "none", and it has tags or "no sign". Unsure is never recorded. A yes to question 2 with a no to question 1 shows the money rule, and the conversation stays open until you change an answer: the page never changes one itself.
 4. **Bring the answers back** after every session. "Download my answers" saves one JSON list of the page's records. Where a view cannot download, the page says so and hides the button, and a helper agent pulls the documents instead, as in step 3 of "The steps". Both kinds of pull give the same records.
-5. **Check, then record.** `status --export` counts the answers not recorded yet and shows the hours left. A record with an unsure or empty answer is left for later and counted. A yes to question 2 under a no to question 1 is refused, and then nothing is recorded.
+5. **Check, then record.** `status --export` counts the conversations the page calls complete and not recorded yet, and shows the hours left. A record the page calls unfinished is left for later and counted. A place recorded already that the page now shows otherwise (other answers, or unfinished again, as after a change to unsure) is named as changed and not recorded again: the gate keeps what was recorded, and the rest are recorded. Any other problem, such as a view that differs, stops the import before it records anything.
 
    `uv run python -m gate.final_labels status --export PULL`
 
    `uv run python tools/label_pages/final/import_first_pass.py PULL --check`
 
    `uv run python tools/label_pages/final/import_first_pass.py PULL --backup BACKUP_FILE`
+
+**For now** (critique 7, D1, D2 and CS4), keep to these rules even with the fixes above:
+
+- Answer on one device at a time. When you pick up another device, reload the page there first.
+- Press "Download my answers" only on a page you just reloaded.
+- Don't open, diff or commit `data/labels/final_labels.jsonl` until all 120 are recorded: each line names its place's run and task. Back up with "Download my answers" instead.
 
 **Second looks** are in the terminal, once the first pass is pushed and the checker has run. `disagreements` lists each place and question still owed one. `second` checks the place, question, answer and clause first, then asks for the sentence: paste it on one line at the prompt and press Enter. The sentence is not an argument, because the shell changes it. QUESTION is a question's name as `disagreements` gives it, and CLAUSE names the PREREG.md or docs/checker_rules.md clause you relied on.
 
@@ -61,9 +67,9 @@ The same steps, with these differences.
 
 ## What the code keeps
 
-- **Blind data.** Each export refuses a hidden run's name, a difficult-customer style or its text, a name of tau2's caller personas, and a score word. The lists come from the gate's code and tau2's pack.
+- **Blind data.** Each export refuses a hidden run's name, a difficult-customer style or its text, a name of tau2's caller personas, and a score word as a field name. A customer's "reward" in a chat is fine (critique 7, D8). The lists come from the gate's code and tau2's pack.
 - **The same view.** Each view carries the fingerprint of the text the gate shows (`gate.labels show`, `gate.sim_audit show`, `gate.final_labels show`). An import refuses an answer given on any other view, or under other rules.
-- **All or nothing.** If one document fails a check, nothing is recorded. A document recorded already the same way is skipped; one recorded differently is refused.
+- **All or nothing.** If one document fails a check, nothing is recorded. A document recorded already the same way is skipped; one recorded differently is refused. The final-run import names a changed place instead and records the rest (critique 7, D2).
 - **Counts only.** The imports print counts and places, never an answer, a quote, a run or a task.
 
 Tests: `tests/test_label_pages.py` and `tests/test_final_page.py`, on the v1 practice run, made-up runs and made-up page documents.

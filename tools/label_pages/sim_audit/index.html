@@ -135,7 +135,7 @@
 (() => {
   // confirm: a removal waiting for a yes, { pos, kind: "none" } or { pos, kind: "remove", k }. Nothing that drops
   // a tag's words is saved before the yes (critique 3, D9).
-  const S = { meta: null, items: [], idx: 0, answers: {}, drafts: {}, db: null, dbState: "connecting", saving: {}, again: {}, errors: {}, savedAt: {}, confirm: null };
+  const S = { meta: null, items: [], idx: 0, answers: {}, drafts: {}, db: null, dbState: "connecting", dbError: "", saving: {}, again: {}, errors: {}, savedAt: {}, confirm: null };
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const norm = (s) => String(s || "").replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/\s+/g, " ").trim().toLowerCase();
@@ -189,9 +189,11 @@
   }
 
   // ---- render ----
+  // Tagging waits for the saved tags, so nothing saved is overwritten, as on the final page (critique 7, D5).
+  const off = () => S.dbState !== "ready";
   function renderStrip() {
     const done = S.items.filter((it) => ["none", "tagged"].includes(stateOf(it))).length;
-    $("progress").textContent = `${done} of ${S.items.length} done`;
+    $("progress").textContent = S.dbState === "ready" ? `${done} of ${S.items.length} done` : S.dbState === "connecting" ? "Loading…" : "Not saving here";
     $("strip").innerHTML = S.items.map((it, i) => {
       const st = stateOf(it);
       const cls = [i === S.idx ? "cur" : "", st === "none" ? "none" : "", st === "tagged" ? "tagged" : "", st === "half" ? "half" : ""].join(" ");
@@ -202,34 +204,38 @@
     const item = S.items[S.idx]; if (!item) return;
     const id = docId(item), el = $("saveState");
     el.className = "save";
-    if (S.dbState === "missing") { el.className = "save err"; el.textContent = "Saving is off here: open this page signed in on claude.ai."; return; }
+    if (S.dbState === "missing") { el.className = "save err"; el.textContent = "Saving is off here, so tagging is off too. Open this page signed in on claude.ai."; return; }
+    if (S.dbState === "connecting") { el.textContent = "Loading your saved tags…"; return; }
+    if (S.dbState === "slow") { el.className = "save err"; el.textContent = "Your saved tags can't be reached yet. Tagging stays off until they load, so nothing saved is overwritten."; return; }
+    if (S.dbState === "error") { el.className = "save err"; el.textContent = `Your saved tags can't be reached (${S.dbError}). Tagging is off. Reload the page to try again.`; return; }
     if (S.errors[id]) { el.className = "save err"; el.textContent = `Not saved (${S.errors[id]}). Change anything to try again.`; return; }
     if (S.saving[id]) { el.textContent = "Saving…"; return; }
     el.textContent = S.savedAt[id] ? `Saved ${S.savedAt[id]}.` : (S.answers[id] ? "Saved." : "");
   }
   function renderTags() {
-    const item = S.items[S.idx], d = draftOf(item), msgs = customerMsgs(item);
+    const item = S.items[S.idx], d = draftOf(item), msgs = customerMsgs(item), dis = off() ? " disabled" : "";
     const ask = S.confirm && S.confirm.pos === item.pos ? S.confirm : null, many = d.tags.length > 1;
     $("noneBtn").setAttribute("aria-pressed", String(d.none));
+    $("noneBtn").disabled = off(); $("addBtn").disabled = off();
     $("confirm").innerHTML = ask && ask.kind === "none"
       ? `<div class="confirm"><p>Marking no sign removes your ${many ? `${d.tags.length} tags` : "tag"} on this conversation.</p>
           <div class="row"><button type="button" data-confirm="yes">Remove ${many ? "tags" : "tag"}, no sign</button><button type="button" data-confirm="no" class="primary">Keep ${many ? "tags" : "tag"}</button></div></div>`
       : "";
     $("tags").innerHTML = d.tags.map((t, k) => {
       const problem = tagProblem(item, t), said = msgs.find((c) => c.n === t.message);
-      const signs = S.meta.signs.map((s) => `<button type="button" data-tag="${k}" data-sign="${s.key}" aria-pressed="${t.sign === s.key}">${esc(s.name)}</button>`).join("");
+      const signs = S.meta.signs.map((s) => `<button type="button" data-tag="${k}" data-sign="${s.key}" aria-pressed="${t.sign === s.key}"${dis}>${esc(s.name)}</button>`).join("");
       const opts = ['<option value="">Choose a message</option>'].concat(msgs.map((c) => `<option value="${c.n}" ${t.message === c.n ? "selected" : ""}>[${c.n}] ${esc(c.t.slice(0, 70))}${c.t.length > 70 ? "…" : ""}</option>`)).join("");
       const rules = ['<option value="">Fill from an instruction</option>'].concat(item.instructions.map((line, j) => `<option value="${j}">${esc(line.slice(0, 80))}${line.length > 80 ? "…" : ""}</option>`)).join("");
       const foot = ask && ask.kind === "remove" && ask.k === k
         ? `<div class="confirm" style="margin-top:0"><p>Remove this tag and what you wrote in it?</p>
             <div class="row"><button type="button" data-confirm="yes">Remove tag</button><button type="button" data-confirm="no" class="primary">Keep tag</button></div></div>`
-        : `<div class="row"><span class="check ${problem ? "no" : "ok"}">${problem ? esc(problem) : "Complete."}</span><span class="spacer"></span><button type="button" data-remove="${k}">Remove</button></div>`;
+        : `<div class="row"><span class="check ${problem ? "no" : "ok"}">${problem ? esc(problem) : "Complete."}</span><span class="spacer"></span><button type="button" data-remove="${k}"${dis}>Remove</button></div>`;
       return `<div class="tag ${problem ? "bad" : ""}">
         <div class="choices">${signs}</div>
-        <label>Customer message<select id="msg-${item.pos}-${k}" data-tag="${k}" data-field="message">${opts}</select></label>
+        <label>Customer message<select id="msg-${item.pos}-${k}" data-tag="${k}" data-field="message"${dis}>${opts}</select></label>
         ${said ? `<div class="said"><span class="who">Message ${said.n}, to copy the quote from</span>${esc(said.t)}</div>` : ""}
-        <label>Quote, trimmed to the words that break the instruction<textarea id="quote-${item.pos}-${k}" data-tag="${k}" data-field="quote" placeholder="Copy only those words from the customer's message">${esc(t.quote)}</textarea></label>
-        <label>Instruction it breaks<select id="rule-${item.pos}-${k}" data-tag="${k}" data-field="rulepick">${rules}</select><textarea id="ins-${item.pos}-${k}" data-tag="${k}" data-field="instruction">${esc(t.instruction)}</textarea></label>
+        <label>Quote, trimmed to the words that break the instruction<textarea id="quote-${item.pos}-${k}" data-tag="${k}" data-field="quote" placeholder="Copy only those words from the customer's message"${dis}>${esc(t.quote)}</textarea></label>
+        <label>Instruction it breaks<select id="rule-${item.pos}-${k}" data-tag="${k}" data-field="rulepick"${dis}>${rules}</select><textarea id="ins-${item.pos}-${k}" data-tag="${k}" data-field="instruction"${dis}>${esc(t.instruction)}</textarea></label>
         ${foot}
       </div>`;
     }).join("");
@@ -252,7 +258,7 @@
   // ---- saving: one write at a time per conversation ----
   async function save(item) {
     const id = docId(item);
-    if (!S.db) { renderSave(); return; }
+    if (!S.db || off()) { renderSave(); return; }
     if (S.saving[id]) { S.again[id] = true; return; }
     S.saving[id] = true; S.again[id] = false; delete S.errors[id]; renderSave();
     const d = draftOf(item);
@@ -280,9 +286,10 @@
     return (S.idx + 1) % S.items.length;
   }
   document.addEventListener("click", (ev) => {
-    const b = ev.target.closest("button"); if (!b) return;
+    const b = ev.target.closest("button"); if (!b || b.disabled) return;
     const item = S.items[S.idx]; if (!item) return;
     if (b.dataset.i) { go(Number(b.dataset.i)); return; }
+    if (off()) return;  // nothing changes before the saved tags load (critique 7, D5)
     const d = draftOf(item), ask = S.confirm && S.confirm.pos === item.pos ? S.confirm : null;
     S.confirm = null;  // any other button drops a question left open
     if (b.dataset.confirm) {
@@ -309,7 +316,7 @@
     if (ask) renderTags();
   });
   document.addEventListener("change", (ev) => {
-    const el = ev.target, item = S.items[S.idx]; if (!item || el.dataset.tag === undefined) return;
+    const el = ev.target, item = S.items[S.idx]; if (!item || off() || el.dataset.tag === undefined) return;
     const t = draftOf(item).tags[Number(el.dataset.tag)];
     if (el.dataset.field === "message") {
       t.message = el.value === "" ? null : Number(el.value);  // the quote stays as typed: it starts empty (D9)
@@ -321,7 +328,7 @@
   });
   document.addEventListener("input", (ev) => {
     const el = ev.target, item = S.items[S.idx];
-    if (!item || el.tagName !== "TEXTAREA" || el.dataset.tag === undefined) return;
+    if (!item || off() || el.tagName !== "TEXTAREA" || el.dataset.tag === undefined) return;
     const t = draftOf(item).tags[Number(el.dataset.tag)];
     t[el.dataset.field] = el.value;
     const card = el.closest(".tag"), problem = tagProblem(item, t), check = card.querySelector(".check");
@@ -341,15 +348,23 @@
   async function connect() {
     let db = null;
     try { db = window.claude && window.claude.use ? await window.claude.use("db") : null; } catch { db = null; }
-    if (!db) { S.dbState = "missing"; renderSave(); return; }
+    if (!db) { S.dbState = "missing"; if (S.items.length) renderItem(); return; }
     S.db = db;
     const slow = setTimeout(() => { if (S.dbState === "connecting") { S.dbState = "slow"; renderSave(); } }, 10000);
     db.collection("audit").onSnapshot((snap) => {
       const next = {};
       for (const doc of snap.docs) if (doc.exists) next[doc.id] = doc.data();
-      S.answers = next; clearTimeout(slow); S.dbState = "ready";
+      S.answers = next;
+      // Tagging starts with the first snapshot the store confirms, never a cached one, and drops what was drawn
+      // before it, so one tap on "No sign" cannot erase saved tags that had not loaded yet (critique 7, D5).
+      if (S.dbState !== "ready" && !(snap.metadata && snap.metadata.fromCache)) {
+        clearTimeout(slow); S.dbState = "ready";
+        S.drafts = {};  // nothing could be changed before this: start from what is saved
+        if (S.items.length) renderItem();
+        return;
+      }
       if (S.items.length) { renderStrip(); if (!S.drafts[docId(S.items[S.idx])]) renderTags(); renderSave(); }
-    }, (err) => { clearTimeout(slow); S.dbState = "error"; const it = S.items[S.idx]; if (it) S.errors[docId(it)] = err.code || "error"; renderSave(); });
+    }, (err) => { clearTimeout(slow); S.dbState = "error"; S.dbError = (err && err.code) || "error"; if (S.items.length) renderItem(); });
   }
   async function load() {
     try {

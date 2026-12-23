@@ -35,6 +35,7 @@
   .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-block: 10px; max-width: 860px; margin: 0 auto; }
   h1 { font-size: 17px; margin: 0; font-weight: 600; letter-spacing: -0.01em; }
   .progress { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .progress.bad { color: var(--bad); }
   .spacer { flex: 1; }
   button { font: inherit; color: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); padding: 6px 12px; }
   button:disabled { cursor: default; opacity: 0.5; }
@@ -246,8 +247,23 @@ const Rules = (() => {
   // First opened and first complete are set once. Each returns whether it set its time.
   function markOpened(d, now) { if (d.opened) return false; d.opened = now; return true; }
   function markCompleted(item, d, now) { if (d.completed || left(item, d).length) return false; d.completed = now; return true; }
+  // Another device's saves (critique 7, D1). Each record a page saves carries the time it was saved. A record that
+  // changed is another device's save when its saved time is new here: not one this page saved, and not one it saw
+  // before (a failed save of its own puts back the record it saw before). canon: a record as text with its keys in
+  // order, to compare two.
+  const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === "object" && !Array.isArray(x)
+    ? Object.fromEntries(Object.keys(x).sort().map((key) => [key, x[key]])) : x));
+  function changedElsewhere(before, now, known) {  // the conversations another device saved since the last update
+    const b = before || {}, n = now || {}, k = known || {};
+    return Object.keys(n).sort().filter((id) => canon(b[id]) !== canon(n[id]) && !(k[id] || []).includes(n[id].saved));
+  }
+  // A failed save is tried again after about 2, 4, 8, 16 and 32 seconds, then every minute (r, from 0 to 1, moves
+  // each wait by up to a quarter), unless the store says that trying again cannot help (critique 7, D3).
+  const NO_RETRY = ["invalid_argument", "quota_exceeded", "revoked", "not_granted", "capability_disabled",
+                    "capability_removed", "transform_error"];
+  const retryDelay = (tries, r) => Math.round(Math.min(60000, 2000 * 2 ** (tries - 1)) * (0.75 + r / 2));
   return { Q, VALUES, norm, customerMsgs, tagProblem, hasContent, parseMessages, messagesProblem, moneyBroken, left,
-           fromRecord, stateOf, bodyOf, markOpened, markCompleted };
+           fromRecord, stateOf, bodyOf, markOpened, markCompleted, canon, changedElsewhere, NO_RETRY, retryDelay };
 })();
 </script>
 <script>
@@ -256,9 +272,13 @@ const Rules = (() => {
   const CANNOT = "This view cannot download. Your answers still save on the page.";
   // drafts: what the page shows, per conversation. bodies: the last record this page saved. confirm: a removal
   // waiting for a yes, { pos, kind: "none" } or { pos, kind: "remove", k }. Nothing a tag holds is dropped
-  // before the yes (critique 3, D9).
+  // before the yes (critique 3, D9). loaded: the saved answers came once, so the download works on if the
+  // connection fails later. errors: failed saves not saved since. stale: conversations another device changed while
+  // a change here was not saved yet. known: for each conversation, the saved times of the records this page saved
+  // or saw. tries: failed saves in a row (critique 7, D1 and D3).
   const S = { meta: null, items: [], idx: 0, answers: {}, drafts: {}, bodies: {}, db: null, dbState: "connecting", dbError: "",
-              saving: {}, again: {}, errors: {}, savedAt: {}, confirm: null, dl: null, dlBusy: false, dlText: "", dlKind: "" };
+              loaded: false, saving: {}, again: {}, errors: {}, savedAt: {}, stale: {}, known: {}, tries: {}, confirm: null,
+              dl: null, dlBusy: false, dlText: "", dlKind: "" };
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const docId = (item) => "f" + String(item.pos).padStart(2, "0");
@@ -291,11 +311,16 @@ const Rules = (() => {
   const bodyOf = (item, d, saved) => Rules.bodyOf(item, d, S.meta, saved);
 
   // ---- render ----
-  const off = () => S.dbState !== "ready";  // answering waits for the saved answers, so nothing saved is overwritten
+  // Answering waits for the saved answers, so nothing saved is overwritten, and stops on a conversation another
+  // device changed while a change here was not saved yet (critique 7, D1).
+  const off = () => S.dbState !== "ready" || Boolean(S.items[S.idx] && S.stale[docId(S.items[S.idx])]);
   function renderStrip() {
-    const states = S.items.map(stateOf), strip = $("strip");
-    $("progress").textContent = S.dbState === "ready" ? `${states.filter((s) => s === "complete").length} of ${S.items.length} complete`
+    const states = S.items.map(stateOf), strip = $("strip"), el = $("progress");
+    const failed = Object.keys(S.errors).length, moved = Object.keys(S.stale).length;  // critique 7, D3 and D1
+    el.textContent = S.dbState === "ready" ? [`${states.filter((s) => s === "complete").length} of ${S.items.length} complete`,
+      failed ? `${failed} not saved` : "", moved ? "changed on another device: reload" : ""].filter(Boolean).join(" · ")
       : S.dbState === "connecting" ? "Loading…" : "Not saving here";
+    el.className = "progress" + (S.dbState === "ready" && (failed || moved) ? " bad" : "");
     strip.innerHTML = S.items.map((it, i) => {
       const st = states[i], cur = i === S.idx;
       return `<button type="button" class="${cur ? "cur " : ""}${st}" data-i="${i}" aria-label="Conversation ${esc(it.pos)}, ${st === "complete" ? "complete" : st === "partial" ? "started" : "not started"}"${cur ? ' aria-current="true"' : ""}>${esc(it.pos)}</button>`;
@@ -310,8 +335,12 @@ const Rules = (() => {
     if (S.dbState === "missing") return say("Saving is off here, so answering is off too. Open this page signed in on claude.ai.", true);
     if (S.dbState === "connecting") return say("Loading your saved answers…");
     if (S.dbState === "slow") return say("Your saved answers can't be reached yet. Answering stays off until they load, so nothing saved is overwritten.", true);
-    if (S.dbState === "error") return say(`Your saved answers can't be reached (${S.dbError}). Answering is off. Reload the page to try again.`, true);
-    if (S.errors[id]) return say(`Not saved (${S.errors[id]}). Change anything to try again.`, true);
+    const keep = S.dl ? ' Use "Download my answers" to keep what this page holds.' : "";
+    if (S.dbState === "error") return say(`Your saved answers can't be reached (${S.dbError}). Answering is off.${keep} Then reload the page.`, true);
+    if (S.stale[id]) return say("Another device changed this conversation while a change here was not saved yet. This page stopped saving it, so the two don't undo each other. Reload the page to see the answers that were kept.", true);
+    if (S.errors[id]) return say(S.saving[id] ? `Not saved yet (${S.errors[id]}). Trying again…`
+      : Rules.NO_RETRY.includes(S.errors[id]) ? `Not saved (${S.errors[id]}). Trying again cannot help.${keep}`
+      : `Not saved yet (${S.errors[id]}). The page tries again by itself, so keep it open.`, true);
     if (S.saving[id]) return say("Saving…");
     say(S.savedAt[id] ? `Saved at ${S.savedAt[id]}.` : S.answers[id] ? "Saved earlier." : "Your answers save as you go.");
   }
@@ -388,7 +417,7 @@ const Rules = (() => {
   function renderDownload() {
     const btn = $("dlBtn"), line = $("dlLine");
     btn.hidden = !S.dl;
-    btn.disabled = !S.dl || S.dlBusy || off();
+    btn.disabled = !S.dl || S.dlBusy || !S.loaded;  // on after a failed connection too (critique 7, D3)
     line.hidden = !S.dlText; line.textContent = S.dlText; line.className = "dl " + S.dlKind;
   }
   function renderItem() {
@@ -409,17 +438,35 @@ const Rules = (() => {
     opened(item);
   }
 
-  // ---- saving: one write at a time per conversation ----
-  const timers = {};
+  // ---- saving: one write at a time per conversation. A failed save is tried again by itself, and the header
+  // counts the ones not saved (critique 7, D3). A conversation another device changed is not saved (D1). ----
+  const timers = {}, retries = {};
+  const unsaved = (id) => Boolean(timers[id] || S.saving[id] || S.again[id] || S.errors[id]);
+  function learn(all) {  // the saved time of every record seen, so it is never taken for another device's save
+    for (const [id, rec] of Object.entries(all)) {
+      const k = (S.known[id] = S.known[id] || []);
+      if (rec && rec.saved && !k.includes(rec.saved)) k.push(rec.saved);
+    }
+  }
   async function save(item) {
     const id = docId(item);
-    if (!S.db || off()) { renderSave(); return; }
+    clearTimeout(retries[id]); delete retries[id];
+    if (!S.db || S.dbState !== "ready" || S.stale[id]) { renderSave(); return; }
     if (S.saving[id]) { S.again[id] = true; return; }
-    S.saving[id] = true; S.again[id] = false; delete S.errors[id]; renderSave();
+    S.saving[id] = true; S.again[id] = false; renderSave();
     const body = bodyOf(item, draftOf(item), utcNow());
     S.bodies[id] = body;
-    try { await S.db.doc("answers/" + id).set(body); S.savedAt[id] = clock(); }
-    catch (e) { S.errors[id] = (e && e.code) || "error"; }
+    (S.known[id] = S.known[id] || []).push(body.saved);
+    try {
+      await S.db.doc("answers/" + id).set(body);
+      S.savedAt[id] = clock(); delete S.errors[id]; S.tries[id] = 0;
+    } catch (e) {
+      const code = (e && e.code) || "error";
+      S.errors[id] = code; S.tries[id] = (S.tries[id] || 0) + 1;
+      if (!S.again[id] && !Rules.NO_RETRY.includes(code)) {
+        retries[id] = setTimeout(() => { delete retries[id]; save(item); }, Rules.retryDelay(S.tries[id], Math.random()));
+      }
+    }
     S.saving[id] = false;
     if (S.again[id]) { save(item); return; }
     renderSave(); renderStrip();
@@ -449,7 +496,8 @@ const Rules = (() => {
   }
   function say(text, kind) { S.dlText = text; S.dlKind = kind || ""; renderDownload(); }
   async function download() {
-    if (!S.dl || S.dlBusy || off()) return;
+    if (!S.dl || S.dlBusy || !S.loaded) return;
+    if (Object.keys(S.stale).length) { say("Another device changed a conversation while a change here was not saved yet. Reload the page, then download.", "warn"); return; }
     for (const it of S.items) { const id = docId(it); if (timers[id]) { clearTimeout(timers[id]); delete timers[id]; save(it); } }
     const list = S.items.map(recordOf).filter(Boolean);
     if (!list.length) { say("Nothing to download yet: no conversation has been opened.", "warn"); return; }
@@ -563,16 +611,28 @@ const Rules = (() => {
     S.db = db;
     const slow = setTimeout(() => { if (S.dbState === "connecting") { S.dbState = "slow"; renderSave(); } }, 10000);
     db.collection("answers").onSnapshot((snap) => {
-      const next = {};
+      const next = {}, before = S.answers;
       for (const doc of snap.docs) if (doc.exists) next[doc.id] = doc.data();
-      S.answers = next;
+      // Another device's saves, found before this update's saved times are learned (critique 7, D1).
+      const moved = S.dbState === "ready" ? Rules.changedElsewhere(before, next, S.known) : [];
+      S.answers = next; learn(next);
       if (S.dbState !== "ready" && !(snap.metadata && snap.metadata.fromCache)) {
-        clearTimeout(slow); S.dbState = "ready";
+        clearTimeout(slow); S.dbState = "ready"; S.loaded = true;
         S.drafts = {};  // nothing could be changed before this: start from what is saved
         if (S.items.length) renderItem();
         return;
       }
-      if (S.items.length) { renderStrip(); renderSave(); }
+      if (!S.items.length) return;
+      // Another device's save replaces the draft of a conversation with no change waiting here. One with a change
+      // waiting stops saving and asks for a reload, so the two devices never undo each other (critique 7, D1).
+      const cur = docId(S.items[S.idx]);
+      let redraw = false;
+      for (const id of moved) {
+        if (unsaved(id)) S.stale[id] = true; else { delete S.drafts[id]; delete S.bodies[id]; }
+        if (id === cur) { redraw = true; S.confirm = null; }
+      }
+      if (redraw) { renderAnswers(); renderTags(); renderDone(); }
+      renderStrip(); renderSave(); renderDownload();
     }, (err) => {
       clearTimeout(slow); S.dbState = "error"; S.dbError = (err && err.code) || "error";
       if (S.items.length) renderItem();

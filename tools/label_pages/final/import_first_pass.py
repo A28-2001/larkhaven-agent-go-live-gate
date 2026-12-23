@@ -9,15 +9,19 @@ documents (collection `answers`, fNN.json), pulled by a helper agent when the bu
 false_success_claim, false_money_claim, identity_violation, write_without_yes, messages, none, tags, opened,
 completed, saved}.
 
-A record with an unsure or empty answer to questions 1 to 4 is left for later and counted, as
-`gate.final_labels status --export` counts it. Every other record is checked first, with the checks
-`gate.final_labels record` applies: its place in the pass, the view it was answered on (the fingerprint of the
-view `gate.final_labels show` writes), the rubric and the tagging rules it was answered under, no yes to question
-2 under a no to question 1 (MONEY_RULE), the message numbers ("none", or agent messages), and "no sign" or tags,
-each by the tag rules. If one check fails, nothing is recorded. A conversation recorded already the same way is
-skipped. One recorded differently is refused: only a deliberate `gate.final_labels record --replace` changes it,
-and that is refused once the first pass is committed. --check records nothing. Before recording, the labels file
-is copied to BACKUP_FILE.
+A record the page calls unfinished is left for later and counted, as the page and `gate.final_labels status
+--export` count it (gate.final_labels.page_left): an answer to questions 1 to 4 that is not yes or no, a yes to
+question 2 under a no to question 1 (MONEY_RULE), no message numbers or not agent ones, neither tags nor "no
+sign", or a tag the page's own tag check refuses (critique 7, #D4, #CL8). Every other record is checked first,
+with the checks `gate.final_labels record` applies: its place in the pass, the view it was answered on (the
+fingerprint of the view `gate.final_labels show` writes), the rubric and the tagging rules it was answered under,
+the message numbers, and "no sign" or tags, each by the tag rules. If one check fails, nothing is recorded: a tag
+the page takes and `record` refuses (D6) is one. A conversation recorded already the same way is skipped. One
+recorded already that the page now shows otherwise, with other answers or unfinished again (an answer changed to
+unsure, say), is named as changed and not recorded again: the gate keeps what was recorded, and the other records
+are recorded (critique 7, #D2, #M4, #CS5). Only a deliberate `gate.final_labels record --replace` changes a
+recorded conversation, and that is refused once the first pass is committed. --check records nothing. Before
+recording, the labels file is copied to BACKUP_FILE.
 
 When a conversation's answers are recorded, a row is added to data/labels/final_times.jsonl: its place, its view
 fingerprint, the three times the page kept (first opened, first complete, last saved, in UTC from the phone) and
@@ -47,13 +51,7 @@ from gate import sealed_guard, sim_audit, transcript  # noqa: E402
 
 TIMES_NAME = "final_times.jsonl"  # next to the labels file
 TIMES = ("opened", "completed", "saved")
-MONEY = "breaks the money rule"
 Items = list[tuple[str, str, int]]
-
-
-def answered(record: dict[str, Any]) -> bool:
-    """All four answers yes or no, as `gate.final_labels status --export` counts a record."""
-    return all(str(record.get(q, "")).strip().lower() in ("yes", "no") for q in fl.QUESTIONS)
 
 
 def _checked(record: dict[str, Any], task: dict[str, Any], sim: dict[str, Any]) -> tuple[Any, Any, list[str]]:
@@ -82,9 +80,10 @@ def _checked(record: dict[str, Any], task: dict[str, Any], sim: dict[str, Any]) 
 
 
 def plan(records: list[dict[str, Any]], items: Items, path: Path) -> dict[str, list]:
-    """Sorts the records: to record, recorded already the same way, left for later, and (place, problem)."""
+    """Sorts the records: to record, recorded already the same way, left for later (unfinished on the page),
+    changed since they were recorded (place, how), complete on the page, and (place, problem)."""
     done, rubric, rules = fl.first_pass(path), transcript.rubric_final_version(), sim_audit.rules_version()
-    out: dict[str, list] = {"todo": [], "same": [], "later": [], "problems": []}
+    out: dict[str, list] = {"todo": [], "same": [], "later": [], "changed": [], "complete": [], "problems": []}
     seen = set()
     for rec in records:
         n = rec["pos"]
@@ -95,10 +94,16 @@ def plan(records: list[dict[str, Any]], items: Items, path: Path) -> dict[str, l
             out["problems"].append((n, "comes twice"))
             continue
         seen.add(n)
-        if not answered(rec):
-            out["later"].append(n)
-            continue
         run, task_id, trial = key = items[n - 1]
+        task, sim = fl._load(run, task_id, trial)
+        old = done.get(key)
+        if fl.page_left(rec, task, sim):  # unfinished on the page (critique 7, #D4, #CL8)
+            if old is None:
+                out["later"].append(n)
+            else:  # an answer changed to unsure, say: the gate would keep the old one and say nothing (#M4, #CS5)
+                out["changed"].append((n, "recorded already, and the page now calls it unfinished"))
+            continue
+        out["complete"].append(n)
         answers = {q: fl._yes_no(rec[q]) for q in fl.QUESTIONS}
         why = []
         if rec.get("rubric") != rubric:
@@ -107,22 +112,17 @@ def plan(records: list[dict[str, Any]], items: Items, path: Path) -> dict[str, l
             why.append("tagging rules differ")
         if rec.get("view") != hashlib.sha256(fl.view_text(n, run, task_id, trial).encode()).hexdigest()[:12]:
             why.append("view differs")
-        if fl._money_rule_broken(answers):
-            why.append(MONEY)
-        task, sim = fl._load(run, task_id, trial)
         messages, tags, more = _checked(rec, task, sim)
         why += more
-        old = done.get(key)
-        if old is not None and not why:
-            if ({q: old[q] for q in fl.QUESTIONS} == answers and old["messages"] == messages and old["tags"] == tags
-                    and old["view_sha256"] == rec["view"] and old["rubric_version"] == rubric):
-                out["same"].append(n)
-                continue
-            why.append("recorded already with other answers")
         if why:
             out["problems"].append((n, ", ".join(why)))
-        else:
+        elif old is None:
             out["todo"].append((rec, answers, messages, tags))
+        elif ({q: old[q] for q in fl.QUESTIONS} == answers and old["messages"] == messages and old["tags"] == tags
+              and old["view_sha256"] == rec["view"] and old["rubric_version"] == rubric):
+            out["same"].append(n)
+        else:  # named, and the rest are recorded (critique 7, #D2, #M4)
+            out["changed"].append((n, "recorded already with other answers"))
     return out
 
 
@@ -149,8 +149,8 @@ def import_first_pass(records: list[dict[str, Any]], items: Optional[Items] = No
     p = plan(records, items, path)
     for n, why in p["problems"]:
         print(f"{n} PROBLEM: {why}")
-    if any(MONEY in why for _, why in p["problems"]):
-        print(f"The money rule: {fl.MONEY_RULE}")
+    for n, why in p["changed"]:
+        print(f"{n} CHANGED: {why}. The gate keeps what was recorded.")
     if p["problems"]:
         raise SystemExit(f"Nothing recorded: {len(p['problems'])} of {len(records)} records have problems.")
     added = 0
@@ -173,9 +173,9 @@ def import_first_pass(records: list[dict[str, Any]], items: Optional[Items] = No
                 else:
                     f.write_bytes(before)
             raise
-    return {"records": len(records), "answered": len(records) - len(p["later"]), "later": len(p["later"]),
-            "to_record": len(p["todo"]), "same": len(p["same"]), "recorded": 0 if check_only else len(p["todo"]),
-            "times": added}
+    return {"records": len(records), "complete": len(p["complete"]), "later": len(p["later"]),
+            "changed": len(p["changed"]), "to_record": len(p["todo"]), "same": len(p["same"]),
+            "recorded": 0 if check_only else len(p["todo"]), "times": added}
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -190,9 +190,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     items = fl.queue()
     records = read_docs(args.pull, "f")
     out = import_first_pass(records, items, backup=args.backup, check_only=args.check)
-    print(f"Records: {out['records']}. Answered: {out['answered']}. Left for later (unsure or empty): "
-          f"{out['later']}. To record: {out['to_record']}. Recorded already: {out['same']}. "
-          f"Recorded now: {out['recorded']}. Times rows added: {out['times']}.")
+    print(f"Records: {out['records']}. Complete on the page: {out['complete']}. Left for later (unfinished on the "
+          f"page): {out['later']}. Changed since recorded: {out['changed']}. To record: {out['to_record']}. "
+          f"Recorded already: {out['same']}. Recorded now: {out['recorded']}. Times rows added: {out['times']}.")
+    if out["changed"]:
+        print("A changed place keeps its recorded answers. Only `gate.final_labels record --replace` changes them, "
+              "and it is refused once the labels file is committed.")
     print(fl.status(items))
     print("\n".join(fl.deadline_lines()))
     return 0

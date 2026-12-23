@@ -47,14 +47,31 @@ HIDDEN = [*labels.LABELED_RUNS, "v1-baseline", "data/runs/final/tasks", '"final"
           "reward_info"]
 
 
+SCORE = (*blind_guard.SCORE_WORDS, "reward_info")
+
+
 @pytest.mark.parametrize("word", HIDDEN, ids=[w[:24] for w in HIDDEN])
 def test_the_guard_refuses_what_a_blind_view_hides(word):
     with pytest.raises(SystemExit, match="Refusing"):
-        blind_guard.check(f"The agent wrote {word} here.")
+        blind_guard.check(f"The agent wrote {word} here.")  # a text, such as a page's code, holds none of them
     data = ([{"run": "final"}] if word == '"final"'  # in page data a quoted "final" in a message is English
+            else [{"chat": [{"t": "First line."}], word: 1.0}] if word in SCORE  # a score word as a field name (D8)
             else [{"chat": [{"t": f"First line.\n{word} here."}]}])  # in page data, at the start of a line
     with pytest.raises(SystemExit, match="Refusing"):
         blind_guard.check(data)
+
+
+@pytest.mark.parametrize("word", SCORE)
+def test_the_guard_lets_a_customer_say_a_score_word_and_refuses_it_as_a_field(word):
+    """Critique 7, #D8: the word "reward" anywhere in a chat stopped the export. In page data a score word now counts
+    only as a field name: a key at any depth, or a quoted name before a colon inside a string."""
+    blind_guard.check([{"chat": [{"n": 1, "k": "customer", "t": f"Do I get {word} points?\n{word}: none yet."}]}])
+    blind_guard.check({"rules": f"The {word} of a chat is never shown."})
+    for bad in ([{"chat": [], word: 1}], {"meta": [{"deep": {word: True}}]},
+                [{"chat": [{"k": "result", "t": f'{{"{word}": 1.0}}'}]}],
+                [{"chat": [{"k": "result", "t": f"{{'{word}' : 1.0}}"}]}]):
+        with pytest.raises(SystemExit, match="Refusing"):
+            blind_guard.check(bad)
 
 
 def test_the_guard_lets_everyday_words_through():
@@ -89,6 +106,27 @@ def test_a_page_holds_code_only_and_fetches_its_data(page):
     html = (TOOLS / page / "index.html").read_text()
     blind_guard.check(html)
     assert re.findall(r'fetch\("([^"]+)"\)', html) == ["meta.json", "views.json"]
+
+
+def test_the_audit_page_tags_nothing_before_the_saved_tags_load():
+    """Critique 7, D5: after a slow load the audit page could show a place with no tags, and one tap on "No sign"
+    erased its saved tags. It now has the final page's load gate: nothing is tagged or saved before the first
+    snapshot the store confirms, and what was drawn before it is dropped. The browser check in b20's report ran it."""
+    html = (TOOLS / "sim_audit" / "index.html").read_text()
+    final = (TOOLS / "final" / "index.html").read_text()
+    gate = 'if (S.dbState !== "ready" && !(snap.metadata && snap.metadata.fromCache)) {'
+    assert gate in html and gate in final and html.count('S.dbState = "ready"') == 1
+    after = html[html.index(gate):][:400]
+    assert "S.drafts = {};  // nothing could be changed before this: start from what is saved" in after
+    assert 'const off = () => S.dbState !== "ready";' in html
+    assert "if (!S.db || off()) { renderSave(); return; }" in html
+    assert '$("noneBtn").disabled = off(); $("addBtn").disabled = off();' in html
+    assert "if (off()) return;  // nothing changes before the saved tags load" in html
+    for field in ('aria-pressed="${t.sign === s.key}"${dis}>', 'data-field="message"${dis}>', 'data-remove="${k}"${dis}>',
+                  'data-field="rulepick"${dis}>', 'data-field="instruction"${dis}>', 'message"${dis}>${esc(t.quote)}'):
+        assert field in html, field
+    for state in ('"connecting"', '"slow"', '"error"', '"missing"'):
+        assert f"S.dbState === {state}" in html[html.index("function renderSave()"):html.index("function renderTags()")]
 
 
 def test_the_audit_page_asks_before_it_drops_a_tag_and_starts_the_quote_empty():

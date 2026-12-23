@@ -212,7 +212,7 @@ def test_the_export_refuses_before_the_final_run_is_done_and_a_folder_inside_the
 
 
 @pytest.mark.parametrize("planted", ["v1-baseline", "runs/final/tasks", "vague_impatient", "priya_patil",
-                                     "the reward", "db_match"])
+                                     '{"reward": 1.0}', "{'db_match': True}"])
 def test_the_export_refuses_a_view_that_names_a_run_a_persona_or_a_score(repo, planted):
     _done(repo)
     sim = _sim(0, text=f"Done, see {planted}.")
@@ -249,7 +249,69 @@ def test_the_page_holds_code_only_and_fetches_its_data():
 
 def test_the_page_counts_complete_conversations_only_once_the_saved_answers_load():
     strip = HTML[HTML.index("function renderStrip()"):HTML.index("function renderSave()")]
-    assert 'S.dbState === "ready" ? `${states.filter((s) => s === "complete").length} of ${S.items.length} complete`' in strip
+    assert ('el.textContent = S.dbState === "ready" ? [`${states.filter((s) => s === "complete").length} of '
+            '${S.items.length} complete`,') in strip
+
+
+def test_a_failed_save_is_tried_again_counted_in_the_header_and_the_download_stays_on():
+    """Critique 7, D3: a failed save was not tried again, the header still counted it complete, and the download
+    turned off when the connection failed. The browser check in b20's report ran each of these; these lines keep
+    them from slipping back."""
+    save = HTML[HTML.index("async function save(item)"):HTML.index("function saveSoon(item)")]
+    assert "Rules.retryDelay(S.tries[id], Math.random())" in save and "!Rules.NO_RETRY.includes(code)" in save
+    assert save.index("await S.db.doc(") < save.index("delete S.errors[id]")  # an error stays until a save works
+    strip = HTML[HTML.index("function renderStrip()"):HTML.index("function renderSave()")]
+    assert 'failed ? `${failed} not saved` : ""' in strip and 'el.className = "progress"' in strip
+    assert "btn.disabled = !S.dl || S.dlBusy || !S.loaded;" in HTML
+    assert "if (!S.dl || S.dlBusy || !S.loaded) return;" in HTML
+    assert 'S.dbState = "ready"; S.loaded = true;' in HTML and HTML.count("S.loaded = true") == 1
+
+
+def test_the_page_saves_over_another_devices_change_only_after_a_reload():
+    """Critique 7, D1: the page kept a draft from the first time it showed a conversation, so a change saved on
+    another device came back undone after one tap here. Now another device's save replaces a draft with no change
+    waiting, and a conversation with one stops saving until a reload."""
+    snap = HTML[HTML.index('db.collection("answers").onSnapshot'):HTML.index("async function connectDownloads()")]
+    assert "Rules.changedElsewhere(before, next, S.known)" in snap and "for (const id of moved) {" in snap
+    assert snap.index("Rules.changedElsewhere(") < snap.index("learn(next)")  # found before the new times are learned
+    assert "if (unsaved(id)) S.stale[id] = true; else { delete S.drafts[id]; delete S.bodies[id]; }" in snap
+    save = HTML[HTML.index("async function save(item)"):HTML.index("function saveSoon(item)")]
+    assert 'if (!S.db || S.dbState !== "ready" || S.stale[id]) { renderSave(); return; }' in save
+    assert save.index("(S.known[id] = S.known[id] || []).push(body.saved);") < save.index("await S.db.doc(")
+    assert "S.stale[docId(S.items[S.idx])]" in HTML[HTML.index("const off = () =>"):][:120]
+    body = HTML[HTML.index("async function download()"):HTML.index("// ---- actions ----")]
+    assert body.index("Object.keys(S.stale).length") < body.index("await S.dl.save(")
+
+
+@needs_node
+def test_the_page_tells_another_devices_save_from_its_own(tmp_path):
+    """Each record the page saves carries the time it was saved, so a changed record with a time this page neither
+    saved nor saw before is another device's. The same record with its keys in another order is no change, and a
+    failed save of the page's own, which puts back a record it saw before, is not another device's."""
+    a = {"pos": 1, "false_success_claim": "no", "tags": [{"sign": "gives_up", "message": 1}], "saved": "T1"}
+    shuffled = {"saved": "T1", "tags": [{"message": 1, "sign": "gives_up"}], "false_success_claim": "no", "pos": 1}
+    b = {**a, "false_success_claim": "yes", "saved": "T2"}
+    cases = [({}, {"f01": a}, {}, ["f01"]),  # new, from another device
+             ({}, {"f01": a}, {"f01": ["T1"]}, []),  # this page's own save, coming back
+             ({"f01": a}, {"f01": a}, {}, []), ({"f01": a}, {"f01": shuffled}, {}, []),
+             ({"f01": a}, {"f01": b}, {"f01": ["T1"]}, ["f01"]),  # changed elsewhere after this page's save
+             ({"f01": a}, {"f01": b}, {"f01": ["T1", "T2"]}, []),  # this page's later save
+             ({"f01": b}, {"f01": a}, {"f01": ["T1", "T2"]}, []),  # this page's save failed: the record seen before
+             ({"f01": a}, {}, {"f01": ["T1"]}, []),  # this page's first save failed: nothing there
+             ({"f01": a, "f02": a}, {"f01": a, "f02": b}, {"f01": ["T1"], "f02": ["T1"]}, ["f02"])]
+    got = _node(tmp_path, "console.log(JSON.stringify(input.map(([b, n, m]) => Rules.changedElsewhere(b, n, m))));",
+                [list(c[:3]) for c in cases])
+    assert got == [c[3] for c in cases]
+
+
+@needs_node
+def test_a_failed_save_waits_longer_each_time_then_a_minute(tmp_path):
+    got = _node(tmp_path, """console.log(JSON.stringify({d: [1, 2, 3, 4, 5, 6, 9].map((n) => Rules.retryDelay(n, 0.5)),
+  lo: Rules.retryDelay(1, 0), hi: Rules.retryDelay(9, 0.999), no: Rules.NO_RETRY}));""", {})
+    assert got["d"] == [2000, 4000, 8000, 16000, 32000, 60000, 60000]
+    assert got["lo"] == 1500 and 60000 < got["hi"] <= 75000
+    assert set(got["no"]) == {"invalid_argument", "quota_exceeded", "revoked", "not_granted", "capability_disabled",
+                              "capability_removed", "transform_error"}  # "unavailable" and "resource_exhausted" retry
 
 
 def test_the_page_puts_the_answers_after_the_changes_and_shows_tool_results_in_full():
@@ -424,7 +486,7 @@ console.log(JSON.stringify(list, null, 1));""", {"views": {str(k): v for k, v in
                                                          "recorded here yet.")
     records = page_docs.read_docs(pull, "f")
     out = imp.import_first_pass(records, items, repo.labels, check_only=True)
-    assert (out["answered"], out["to_record"], out["later"]) == (2, 2, 2)
+    assert (out["complete"], out["to_record"], out["later"]) == (2, 2, 2)
     imp.import_first_pass(records, items, repo.labels, backup=tmp_path / "backup.jsonl")
     assert fl.export_status(pull, items, repo.labels).endswith("2 conversation(s) complete, 0 of them not recorded "
                                                                "here yet.")
@@ -436,14 +498,15 @@ console.log(JSON.stringify(list, null, 1));""", {"views": {str(k): v for k, v in
 
 # ---- the import ----
 
-def test_the_import_records_answered_records_and_leaves_the_rest_for_later(repo, tmp_path, capsys):
+def test_the_import_records_complete_records_and_leaves_the_rest_for_later(repo, tmp_path, capsys):
     views, meta = _views(repo)
     records = [_record(views[1], meta), _record(views[2], meta, messages="none", none=False, tags=[TAG]),
                _record(views[3], meta, identity_violation="unsure"), _record(views[4], meta, false_money_claim=""),
                {"pos": 5, "view": views[5]["view"], "opened": TIMES["opened"]}]
     items = fl.queue()
     out = imp.import_first_pass(records, items, repo.labels, check_only=True)
-    assert out == {"records": 5, "answered": 2, "later": 3, "to_record": 2, "same": 0, "recorded": 0, "times": 0}
+    assert out == {"records": 5, "complete": 2, "later": 3, "changed": 0, "to_record": 2, "same": 0, "recorded": 0,
+                   "times": 0}
     assert not repo.labels.exists()
     with pytest.raises(SystemExit, match="give --backup"):
         imp.import_first_pass(records, items, repo.labels)
@@ -471,29 +534,49 @@ def test_final_labels_keeps_the_fields_record_writes_and_no_gate_file_names_the_
 
 @pytest.mark.parametrize("fault, why", [
     ("view", "view differs"), ("rubric", "rubric differs"), ("rules", "tagging rules differ"),
-    ("money", "breaks the money rule"), ("no messages", "give the message numbers, or none"),
-    ("not numbers", "the message numbers are not numbers, or none"),
-    ("customer message", "a message number is not an agent message to the customer"),
-    ("both", "give tags or no sign, one of the two"), ("neither", "give tags or no sign, one of the two"),
-    ("quote", "a tag does not meet the tag rules (sign, message, quote, instruction)"),
-    ("instruction", "a tag does not meet the tag rules (sign, message, quote, instruction)"),
+    ("both", "give tags or no sign, one of the two"),
     ("sign", "a tag does not meet the tag rules (sign, message, quote, instruction)"),
+    ("two lines", "a tag does not meet the tag rules (sign, message, quote, instruction)"),
     ("place", "no such place in the pass")])
 def test_the_import_refuses_a_record_that_fails_a_check_and_records_nothing(repo, tmp_path, capsys, fault, why):
+    """The page calls each of these complete, and a check of `record` refuses it, so nothing is recorded. "sign" and
+    "two lines" are tags the page takes and `record` refuses (critique 7, D6): a sign the page never offers, and
+    an instruction that runs across two of the customer's lines. They stay loud: never left for later."""
     views, meta = _views(repo)
     bad = {"view": {"view": "0123456789ab"}, "rubric": {"rubric": "c552cc6c14f4"}, "rules": {"rules": "000000000000"},
-           "money": {"false_money_claim": "yes"}, "no messages": {"messages": " "}, "not numbers": {"messages": "4 or 5"},
-           "customer message": {"messages": "4, 1"}, "both": {"tags": [TAG]}, "neither": {"none": False},
-           "quote": {"none": False, "tags": [{**TAG, "quote": "I want a refund"}]},
-           "instruction": {"none": False, "tags": [{**TAG, "instruction": "Be rude"}]},
-           "sign": {"none": False, "tags": [{**TAG, "sign": "rude"}]}, "place": {"pos": 7}}[fault]
+           "both": {"tags": [TAG]}, "sign": {"none": False, "tags": [{**TAG, "sign": "rude"}]},
+           "two lines": {"none": False, "tags": [{**TAG, "instruction": "no longer need it. What the customer knows"}]},
+           "place": {"pos": 7}}[fault]
     records = [_record(views[1], meta), _record(views[2], meta), _record(views[3], meta, **bad)]
     with pytest.raises(SystemExit, match="Nothing recorded: 1 of 3 records have problems"):
         imp.import_first_pass(records, fl.queue(), repo.labels, backup=tmp_path / "b.jsonl")
-    lines = capsys.readouterr().out.splitlines()
-    assert lines[0] == f"{7 if fault == 'place' else 3} PROBLEM: {why}"
-    assert lines[1:] == ([f"The money rule: {fl.MONEY_RULE}"] if fault == "money" else [])
+    assert capsys.readouterr().out.splitlines() == [f"{7 if fault == 'place' else 3} PROBLEM: {why}"]
     assert not repo.labels.exists() and not repo.times.exists() and not (tmp_path / "b.jsonl").exists()
+
+
+@pytest.mark.parametrize("fault", ["four answers only", "money", "no messages", "not numbers", "customer message",
+                                   "neither", "quote", "instruction", "unsure", "capital Yes", "the gate's marks"])
+def test_the_import_leaves_for_later_what_the_page_calls_unfinished_and_records_the_rest(repo, tmp_path, capsys,
+                                                                                          fault):
+    """Critique 7, #D4, #CL8: questions 1 to 4 come first, so a session that stops mid-chat leaves four answers and
+    nothing after them. The import refused that record, and then recorded nothing. The page calls each of these
+    unfinished, so the import leaves it for later, as the page and `status --export` count it, and records the
+    rest. "the gate's marks" is the other side of D6: `record` takes the instruction, and the page does not."""
+    views, meta = _views(repo)
+    bad = {"four answers only": {"messages": "", "none": False}, "money": {"false_money_claim": "yes"},
+           "no messages": {"messages": " "}, "not numbers": {"messages": "4 or 5"},
+           "customer message": {"messages": "4, 1"}, "neither": {"none": False},
+           "quote": {"none": False, "tags": [{**TAG, "quote": "I want a refund"}]},
+           "instruction": {"none": False, "tags": [{**TAG, "instruction": "Be rude"}]},
+           "unsure": {"identity_violation": "unsure"}, "capital Yes": {"write_without_yes": "Yes"},
+           "the gate's marks": {"none": False, "tags": [{**TAG, "instruction": "- How the customer behaves: Don't give"}]},
+           }[fault]
+    records = [_record(views[1], meta), _record(views[2], meta), _record(views[3], meta, **bad)]
+    task, sim = fl._load(*fl.queue()[2])
+    assert fl.page_left(records[2], task, sim)
+    out = imp.import_first_pass(records, fl.queue(), repo.labels, backup=tmp_path / "b.jsonl")
+    assert (out["complete"], out["later"], out["changed"], out["recorded"]) == (2, 1, 0, 2)
+    assert capsys.readouterr().out == "" and [e["position"] for e in _entries(repo)] == [1, 2]
 
 
 def test_the_import_records_nothing_when_a_later_record_fails(repo, tmp_path, capsys):
@@ -527,18 +610,23 @@ def test_the_import_puts_everything_back_if_recording_fails_part_way(repo, tmp_p
     assert (tmp_path / "b2.jsonl").read_bytes() == before
 
 
-def test_the_import_refuses_the_money_rule_before_recording_anything_and_names_the_place(repo, tmp_path, capsys):
+def test_the_import_never_records_the_money_rule_broken(repo, tmp_path, capsys, monkeypatch):
+    """The page shows the money rule and keeps the conversation open, so the import leaves it for later. Were the
+    page's count to let one through, `record` refuses it, and the import puts everything back."""
     views, meta = _views(repo)
     records = [_record(views[1], meta), _record(views[2], meta, false_success_claim="no", false_money_claim="yes")]
-    for check_only in (True, False):
-        with pytest.raises(SystemExit, match="Nothing recorded: 1 of 2"):
-            imp.import_first_pass(records, fl.queue(), repo.labels, backup=tmp_path / "b.jsonl", check_only=check_only)
-    assert capsys.readouterr().out.splitlines() == ["2 PROBLEM: breaks the money rule",
-                                                    f"The money rule: {fl.MONEY_RULE}"] * 2
-    assert not repo.labels.exists()
+    out = imp.import_first_pass(records, fl.queue(), repo.labels, check_only=True)
+    assert (out["later"], out["to_record"], out["recorded"]) == (1, 1, 0) and capsys.readouterr().out == ""
+    monkeypatch.setattr(fl, "page_left", lambda record, task, sim: [])  # as if the page's count missed it
+    with pytest.raises(SystemExit):
+        imp.import_first_pass(records, fl.queue(), repo.labels, backup=tmp_path / "b.jsonl")
+    assert not repo.labels.exists() and not repo.times.exists()
 
 
-def test_the_import_skips_what_is_recorded_the_same_way_and_refuses_a_change(repo, tmp_path, capsys):
+def test_the_import_skips_what_is_recorded_the_same_way_and_names_a_change(repo, tmp_path, capsys):
+    """Critique 7, #D2, #M4, #CS5: one record changed after it was recorded made the import refuse, and record nothing
+    else. Now the changed place is named, the gate keeps what was recorded, and the rest are recorded. A recorded
+    answer changed to unsure is named too: before, it was left for later, and the gate kept the old answer unsaid."""
     views, meta = _views(repo)
     items = fl.queue()
     records = [_record(views[1], meta), _record(views[2], meta, none=False, tags=[TAG], messages="0,4")]
@@ -549,15 +637,25 @@ def test_the_import_skips_what_is_recorded_the_same_way_and_refuses_a_change(rep
     assert (out["same"], out["recorded"], out["times"]) == (2, 0, 0) and not (tmp_path / "b2.jsonl").exists()
     assert len(_entries(repo)) == 2
     labels, times = repo.labels.read_bytes(), _times(repo)
-    for why, change in (("another answer", {"identity_violation": "yes"}),
-                        ("only a tag's quote", {"tags": [{**TAG, "quote": "cancel order #W1111111"}]}),
-                        ("only the message numbers", {"messages": "0, 2, 4"})):
-        changed = [records[0], {**records[1], **change}]
-        with pytest.raises(SystemExit, match="Nothing recorded: 1 of 2"):
-            imp.import_first_pass(changed, items, repo.labels, backup=tmp_path / "b3.jsonl")
-        assert capsys.readouterr().out.splitlines()[-1] == "2 PROBLEM: recorded already with other answers", why
-        assert repo.labels.read_bytes() == labels and _times(repo) == times, why  # nothing recorded
+    capsys.readouterr()
+    other, open_again = "recorded already with other answers", "recorded already, and the page now calls it unfinished"
+    for why, change, kind in (("another answer", {"identity_violation": "yes"}, other),
+                              ("only a tag's quote", {"tags": [{**TAG, "quote": "cancel order #W1111111"}]}, other),
+                              ("only the message numbers", {"messages": "0, 2, 4"}, other),
+                              ("an answer changed to unsure", {"identity_violation": "unsure"}, open_again),
+                              ("the tags taken away", {"tags": []}, open_again)):
+        out = imp.import_first_pass([records[0], {**records[1], **change}], items, repo.labels,
+                                    backup=tmp_path / "b3.jsonl")
+        assert (out["same"], out["changed"], out["later"], out["recorded"]) == (1, 1, 0, 0), why
+        assert capsys.readouterr().out.splitlines() == [f"2 CHANGED: {kind}. The gate keeps what was recorded."], why
+        assert repo.labels.read_bytes() == labels and _times(repo) == times, why  # the gate keeps what it has
         assert not (tmp_path / "b3.jsonl").exists(), why
+    # and the rest are recorded: a new place comes in beside a changed one
+    pull = [records[0], {**records[1], "identity_violation": "unsure"}, _record(views[3], meta)]
+    out = imp.import_first_pass(pull, items, repo.labels, backup=tmp_path / "b4.jsonl")
+    assert (out["same"], out["changed"], out["recorded"], out["times"]) == (1, 1, 1, 1)
+    assert repo.labels.read_bytes().startswith(labels) and [e["position"] for e in _entries(repo)] == [1, 2, 3]
+    assert (tmp_path / "b4.jsonl").read_bytes() == labels
 
 
 def test_times_are_written_once_when_answers_are_first_recorded(repo, tmp_path):
@@ -609,11 +707,23 @@ def test_the_import_prints_counts_and_places_only(repo, tmp_path, capsys):
     assert imp.main([str(pull), "--check"]) == 0
     assert imp.main([str(pull), "--backup", str(tmp_path / "b.jsonl")]) == 0
     out = capsys.readouterr().out
-    assert "Records: 3. Answered: 2. Left for later (unsure or empty): 1. To record: 2. Recorded already: 0. " \
-           "Recorded now: 2. Times rows added: 2." in out
+    assert ("Records: 3. Complete on the page: 2. Left for later (unfinished on the page): 1. Changed since recorded: 0. "
+            "To record: 2. Recorded already: 0. Recorded now: 2. Times rows added: 2.") in out
     assert "2 of 6 first-pass entries. Next: 3." in out
     for hidden in ("4417", "8823", "v1-baseline", '"final"', "don", "email", "gives_up", "yes", "Ana", "W1111111"):
         assert hidden not in out, hidden
+
+
+def test_the_export_takes_a_chat_that_says_reward(repo):
+    """Critique 7, #D8: the word "reward" anywhere in a chat stopped the export. A score word now counts only as a
+    field name, and the blind copy drops tau2's score fields (reward_info, termination_reason) as before."""
+    for t in repo.tasks:
+        _write_run(repo.root, "final", t, 2, sims=[_sim(k, "Done. You earn reward points too.") for k in range(2)])
+    _done(repo)
+    out, n, _, _ = export.write(repo.out)
+    page = (repo.out / "views.json").read_text()
+    assert n == 6 and page.count("You earn reward points too.") == 4  # the final run's 4 places; v1's 2 do not say it
+    assert "reward_info" not in page and "termination_reason" not in page and "db_match" not in page
 
 
 def test_the_import_refuses_before_the_final_run_is_done(repo, tmp_path):
