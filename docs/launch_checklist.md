@@ -8,7 +8,7 @@ Draft, Dec 18, 2026 (critique 7, #PL5 and #OC5). What to check before, during an
 
 ## Before the launch
 
-- [ ] **Run one chat first.** SPEC.md asks for "a 2-task dry run before every long launch" (section 8.1). A sealed run can't do one, so run one practice chat under a new run_id, with the two models of `configs/final.yaml`. It is the first real test of the Google error shapes that `gate.llm_patch` matches.
+- [ ] **Run two chats first.** SPEC.md asks for "a 2-task dry run before every long launch" (section 8.1). A sealed run can't do one, so run two practice chats, one on each of two practice tasks, under a new run_id, with the two models of `configs/final.yaml`. It is the first real test of the Google error shapes that `gate.llm_patch` matches.
 - [ ] **Run the canary.** `uv run python -m gate.canary` records the model versions Google says it served. **Open:** what a change would mean, and where the records go (critique 7, #OC4).
 - [ ] **Plan on more than 53 hours.** The run is 80 chats, and the baseline took over 40 minutes a chat.
 - [ ] **Keep the Mac awake.** No step does this yet, and v1 once sat idle for 33.5 hours while the Mac slept (`DEVIATIONS.md`, the 2026-12-04 note on v1's first pass). Start the run under `caffeinate -i`, as in `caffeinate -i uv run python -m gate.runner configs/final.yaml`. Keep the lid open, since a closed lid sleeps the Mac anyway, and charge it before a night away.

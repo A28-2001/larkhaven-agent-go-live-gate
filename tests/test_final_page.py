@@ -212,7 +212,8 @@ def test_the_export_refuses_before_the_final_run_is_done_and_a_folder_inside_the
 
 
 @pytest.mark.parametrize("planted", ["v1-baseline", "runs/final/tasks", "vague_impatient", "priya_patil",
-                                     '{"reward": 1.0}', "{'db_match': True}"])
+                                     '{"reward": 1.0}', "{'db_match': True}",
+                                     "termination_reason: user_stop", "reward_info here"])  # as text (b20 check)
 def test_the_export_refuses_a_view_that_names_a_run_a_persona_or_a_score(repo, planted):
     _done(repo)
     sim = _sim(0, text=f"Done, see {planted}.")
@@ -281,6 +282,34 @@ def test_the_page_saves_over_another_devices_change_only_after_a_reload():
     assert "S.stale[docId(S.items[S.idx])]" in HTML[HTML.index("const off = () =>"):][:120]
     body = HTML[HTML.index("async function download()"):HTML.index("// ---- actions ----")]
     assert body.index("Object.keys(S.stale).length") < body.index("await S.dl.save(")
+
+
+@needs_node
+def test_a_failed_save_waiting_to_be_tried_again_is_not_dropped_for_another_devices(tmp_path):
+    """The main session's check of b20 (critique 7, D1). While a failed save waits to be tried again, only S.errors
+    says this page holds a change not saved yet. Without it in unsaved(), another device's save of the same place
+    took the draft away without a word, and the next try saved the other device's answers. This runs the page's own
+    unsaved() and the line that acts on another device's save."""
+    assert len(re.findall(r"^ *const unsaved = ", HTML, re.M)) == 1
+    line = re.search(r"^ *const unsaved = \(id\) => .*;$", HTML, re.M).group(0)
+    snap = HTML[HTML.index('db.collection("answers").onSnapshot'):HTML.index("async function connectDownloads()")]
+    act = re.search(r"^ *if \(unsaved\(id\)\) .*$", snap, re.M).group(0).strip()
+    got = _node(tmp_path, f"""
+const S = {{ saving: {{}}, again: {{}}, errors: {{}}, stale: {{}}, drafts: {{}}, bodies: {{}} }}, timers = {{}};
+{line}
+for (const [id, wait, value] of input) {{
+  if (wait === "timers") timers[id] = value; else if (wait) S[wait][id] = value;
+  S.drafts[id] = {{ false_success_claim: "yes" }}; S.bodies[id] = {{ saved: "T1" }};
+}}
+for (const [id] of input) {{ {act} }}  // another device saved every place
+console.log(JSON.stringify([input.map(([id]) => [Boolean(S.stale[id]), id in S.drafts]),
+                            [Rules.NO_RETRY.includes(input[0][2]), Rules.NO_RETRY.includes(input[1][2])]]));""",
+                [["f01", "errors", "unavailable"],  # failed, and waiting to be tried again
+                 ["f02", "errors", "quota_exceeded"],  # failed, and trying again cannot help
+                 ["f03", None, None],  # nothing waiting here: the other device's answers are shown
+                 ["f04", "timers", 7], ["f05", "saving", True], ["f06", "again", True]])
+    kept = [True, True]  # stops saving and keeps the change, until a reload
+    assert got == [[kept, kept, [False, False], kept, kept, kept], [False, True]]
 
 
 @needs_node
@@ -731,7 +760,7 @@ def test_the_import_prints_counts_and_places_only(repo, tmp_path, capsys):
 
 
 def test_the_export_takes_a_chat_that_says_reward(repo):
-    """Critique 7, #D8: the word "reward" anywhere in a chat stopped the export. A score word now counts only as a
+    """Critique 7, #D8: the word "reward" anywhere in a chat stopped the export. That one word now counts only as a
     field name, and the blind copy drops tau2's score fields (reward_info, termination_reason) as before."""
     for t in repo.tasks:
         _write_run(repo.root, "final", t, 2, sims=[_sim(k, "Done. You earn reward points too.") for k in range(2)])

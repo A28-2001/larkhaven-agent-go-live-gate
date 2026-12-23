@@ -30,4 +30,4 @@ The steps are in the order their gates open. Work for a later step may be built 
    - Every rule Aakash still owes, except the read of the checker calls, which is in step 6.
    - The simulator audit (PREREG.md section 8, `gate.sim_audit`), the tagging rules' one dry run on practice conversations. It records the rules' fingerprint, so it comes after any change to the tagging rules (critique 7, #PL3).
    - The fix check's largest agent request must be at most 14,400 tokens, 90% of Gemma's 16,000 a minute (phase 3 critique, m4).
-9. **`v2`.** Tagged after the end-of-phase critique of a frozen copy, on Aakash's go. The final run is launched only on his go. Before the launch, go through `docs/launch_checklist.md` (critique 7, #PL5).
+9. **`v2`.** Tagged after the end-of-phase critique of a frozen copy, on Aakash's go. The final run is launched only on Aakash's go. Before the launch, go through `docs/launch_checklist.md` (critique 7, #PL5).

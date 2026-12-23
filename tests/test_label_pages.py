@@ -55,18 +55,26 @@ def test_the_guard_refuses_what_a_blind_view_hides(word):
     with pytest.raises(SystemExit, match="Refusing"):
         blind_guard.check(f"The agent wrote {word} here.")  # a text, such as a page's code, holds none of them
     data = ([{"run": "final"}] if word == '"final"'  # in page data a quoted "final" in a message is English
-            else [{"chat": [{"t": "First line."}], word: 1.0}] if word in SCORE  # a score word as a field name (D8)
+            else [{"chat": [{"t": "First line."}], word: 1.0}] if word in blind_guard.EVERYDAY_SCORE_WORDS  # (D8)
             else [{"chat": [{"t": f"First line.\n{word} here."}]}])  # in page data, at the start of a line
     with pytest.raises(SystemExit, match="Refusing"):
         blind_guard.check(data)
 
 
 @pytest.mark.parametrize("word", SCORE)
-def test_the_guard_lets_a_customer_say_a_score_word_and_refuses_it_as_a_field(word):
-    """Critique 7, #D8: the word "reward" anywhere in a chat stopped the export. In page data a score word now counts
-    only as a field name: a key at any depth, or a quoted name before a colon inside a string."""
-    blind_guard.check([{"chat": [{"n": 1, "k": "customer", "t": f"Do I get {word} points?\n{word}: none yet."}]}])
-    blind_guard.check({"rules": f"The {word} of a chat is never shown."})
+def test_the_guard_lets_a_customer_say_reward_and_no_other_score_word(word):
+    """Critique 7, #D8: the word "reward" anywhere in a chat stopped the export. In page data that one word now
+    counts only as a field name: a key at any depth, or a quoted name before a colon inside a string. The main
+    session's check of b20: every other score word, and "reward" with an "_..." ending, is refused anywhere, as
+    before #D8."""
+    assert blind_guard.EVERYDAY_SCORE_WORDS == ("reward",)
+    for said in ([{"chat": [{"n": 1, "k": "customer", "t": f"Do I get {word} points?\n{word}: none yet."}]}],
+                 {"rules": f"The {word} of a chat is never shown."}):
+        if word == "reward":
+            blind_guard.check(said)
+        else:
+            with pytest.raises(SystemExit, match="Refusing"):
+                blind_guard.check(said)
     for bad in ([{"chat": [], word: 1}], {"meta": [{"deep": {word: True}}]},
                 [{"chat": [{"k": "result", "t": f'{{"{word}": 1.0}}'}]}],
                 [{"chat": [{"k": "result", "t": f"{{'{word}' : 1.0}}"}]}]):

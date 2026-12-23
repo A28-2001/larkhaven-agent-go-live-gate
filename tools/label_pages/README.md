@@ -67,7 +67,7 @@ The same steps, with these differences.
 
 ## What the code keeps
 
-- **Blind data.** Each export refuses a hidden run's name, a difficult-customer style or its text, a name of tau2's caller personas, and a score word as a field name. A customer's "reward" in a chat is fine (critique 7, D8). The lists come from the gate's code and tau2's pack.
+- **Blind data.** Each export refuses a hidden run's name, a difficult-customer style or its text, a name of tau2's caller personas, and a score word. A customer's "reward" in a chat is fine, so that one word alone is refused only as a field name. "reward_info" and the other score words are refused anywhere (critique 7, D8). The lists come from the gate's code and tau2's pack.
 - **The same view.** Each view carries the fingerprint of the text the gate shows (`gate.labels show`, `gate.sim_audit show`, `gate.final_labels show`). An import refuses an answer given on any other view, or under other rules.
 - **All or nothing.** If one document fails a check, nothing is recorded. A document recorded already the same way is skipped; one recorded differently is refused. The final-run import names a changed place instead and records the rest (critique 7, D2).
 - **Counts only.** The imports print counts and places, never an answer, a quote, a run or a task.

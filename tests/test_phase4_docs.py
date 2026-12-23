@@ -51,7 +51,8 @@ def test_the_launch_checklist_holds_each_line_of_critique_7_item_9():
     want = {
         "the free limits, with the date they were last checked": ("free limits", "`docs/limits.md`, line 3",
                                                                   "`configs/free_models.yaml`"),
-        "one practice chat first": ("one practice chat", "SPEC.md", "section 8.1", "`configs/final.yaml`"),
+        "two practice chats first": ("two practice chats", "two practice tasks", '"a 2-task dry run', "SPEC.md",
+                                     "section 8.1", "`configs/final.yaml`"),
         "the canary before": ("`uv run python -m gate.canary`", "**Open:**", "#OC4"),
         "more than 53 hours": ("53 hours", "80 chats", "40 minutes"),
         "the Mac kept awake": ("33.5 hours", "`DEVIATIONS.md`", "caffeinate -i", "lid open"),
@@ -81,4 +82,4 @@ def test_the_checklist_points_at_what_is_there():
 def test_the_new_words_are_plain():
     for text in (CHECKLIST_PATH.read_text(), _step(8), _step(9), README.split("**Where it stands:**", 1)[1]):
         assert "\u2014" not in text and "\u2013" not in text
-    assert not re.search(r"\b(he|his|him|she|her|hers)\b", CHECKLIST_PATH.read_text(), re.I)
+        assert not re.search(r"\b(he|his|him|she|her|hers)\b", text, re.I)  # name Aakash, or say "you"
