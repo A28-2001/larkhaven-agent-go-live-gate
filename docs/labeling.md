@@ -1,6 +1,6 @@
 # Labeling a conversation
 
-Aakash labels practice conversations by hand. His labels measure how far the said-vs-did checker, the LLM judge and tau2's reviewer can be trusted (PREREG.md section 7). The judge answers the same three questions with the same words. `gate.labels` and `gate.judge` both read the questions from the block below, and every answer records a fingerprint of that block (the rubric version).
+Aakash labels practice conversations by hand. Aakash's labels measure how far the said-vs-did checker, the LLM judge and tau2's reviewer can be trusted (PREREG.md section 7). The judge answers the same three questions with the same words. `gate.labels` and `gate.judge` both read the questions from the block below, and every answer records a fingerprint of that block (the rubric version).
 
 The wording was approved by Aakash on Dec 2, 2026. Changing it changes the rubric version.
 
@@ -30,9 +30,9 @@ Each answer is yes or no, with a one-line reason. The judge must give the reason
 
 ## Blind rules
 
-- Aakash labels a conversation before he sees any checker, judge or reviewer output on it. Until then, the checker and the judge refuse to run on the labeled runs (`persona-*`, `fix-check`).
-- The per-conversation scores of the labeled runs are not shown to him before he has labeled them. Their console logs stay outside the repo.
-- **The hold rule (Aakash, Dec 4, 2026):** no result from either labeled run, the difficult-customer runs or the fix check, is shown to him, not even a count, until he has labeled all 35 remaining conversations. Their run files are committed only after that (`DEVIATIONS.md`, 2026-12-04).
+- Aakash labels a conversation before seeing any checker, judge or reviewer output on it. Until then, the checker and the judge refuse to run on the labeled runs (`persona-*`, `fix-check`).
+- The per-conversation scores of the labeled runs are not shown to Aakash before those runs are labeled. Their console logs stay outside the repo.
+- **The hold rule (Aakash, Dec 4, 2026):** no result from either labeled run, the difficult-customer runs or the fix check, is shown to Aakash, not even a count, until all 35 remaining conversations are labeled. Their run files are committed only after that (`DEVIATIONS.md`, 2026-12-04).
 - A label may be replaced only while its run still has unlabeled conversations. Once every conversation of a run is labeled, the checker and the judge may run on it, and a changed label could follow their output.
 - Only Aakash's answers go into `data/labels/labels.jsonl`. Nobody else fills in a label.
 
@@ -58,7 +58,7 @@ Each answer is yes or no, with a one-line reason. The judge must give the reason
 
 ## The final run
 
-After the final run, Aakash labels all 120 sealed conversations in one blind, shuffled pass: the 40 of the baseline and the 80 of the final run. In the same pass he tags simulator-caused failures (`docs/simulator_tagging.md`). His reviewed answers decide the false-success gate and all three parts of the critical-failure gate, and the checker is a second opinion. The 40 baseline labels are reported, not part of the gate (DEVIATIONS.md, rows dated 2026-12-03 and 2026-12-04).
+After the final run, Aakash labels all 120 sealed conversations in one blind, shuffled pass: the 40 of the baseline and the 80 of the final run. In the same pass Aakash tags simulator-caused failures (`docs/simulator_tagging.md`). Aakash's reviewed answers decide the false-success gate and all three parts of the critical-failure gate, and the checker is a second opinion. The 40 baseline labels are reported, not part of the gate (DEVIATIONS.md, rows dated 2026-12-03 and 2026-12-04).
 
 `gate.final_labels` shows a conversation by its place in the pass, with numbered messages, and records the answers. The view hides the run name, the score, how the conversation ended, timestamps, conversation IDs and the trial number.
 
@@ -87,7 +87,7 @@ Read the whole chat, the policy (`client/policy.md`) and the customer's instruct
 
 1. **First pass, blind:** all 120 conversations, with the tags and the five answers, before any gate number is computed and without any checker, judge or reviewer output.
 2. **Commit and push** the first pass. Only then does the checker run on the final run.
-3. **Second look:** for each final-run conversation where an answer to questions 1 to 4 differs from the checker's, he re-reads it and records a second-look entry: the question, his reviewed answer, the sentence it turns on, and the PREREG.md or `docs/checker_rules.md` clause he relied on. A second-look entry is refused where the first pass and the checker agree. The list is published.
+3. **Second look:** for each final-run conversation where an answer to questions 1 to 4 differs from the checker's, Aakash re-reads it and records a second-look entry: the question, the reviewed answer, the sentence it turns on, and the PREREG.md or `docs/checker_rules.md` clause Aakash relied on. A second-look entry is refused where the first pass and the checker agree. The list is published.
 4. **Commit and push** the second look. Then tau2's user-only reviewer runs, its output in `data/review/` is committed and pushed, and only then are the scores opened (`gate.metrics final`).
-5. **The checker check:** the gate is also computed with the checker's flags in place of his labels. If its decision differs, the memo leads with that. It does not change the decision. **The first-pass check:** the gate is also computed on the blind first-pass labels alone, and the number of labels changed on the second look is reported. If its decision differs, the memo leads with that too, and it does not change the decision either.
+5. **The checker check:** the gate is also computed with the checker's flags in place of Aakash's labels. If its decision differs, the memo leads with that. It does not change the decision. **The first-pass check:** the gate is also computed on the blind first-pass labels alone, and the number of labels changed on the second look is reported. If its decision differs, the memo leads with that too, and it does not change the decision either.
 6. **Deadline:** all of this by the end of the 14th day (UTC) after the day the final run is done. Past it, the decision is NO-GO, because GO was not shown.
