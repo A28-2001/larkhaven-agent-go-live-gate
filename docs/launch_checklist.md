@@ -21,3 +21,4 @@ Draft, Dec 18, 2026 (critique 7, #PL5 and #OC5). What to check before, during an
 ## After the run
 
 - [ ] **Run the canary again**, then compare the records: `uv run python -m gate.canary --compare`. **Open**, as above (critique 7, #OC4).
+- [ ] **Commit the ledger before the scores.** The scores refuse unless `data/ledger.csv` and `configs/sealed.yaml` are exactly as committed (`DEVIATIONS.md`, 2026-12-18).

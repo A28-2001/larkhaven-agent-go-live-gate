@@ -1,7 +1,8 @@
 """The phase 4 docs that critique 7 asked to bring up to date (#PL3, #PL5, #OC5, #CL10, #CL5, #M1). No gate code
 reads their words, so these tests hold them: the simulator audit's place before `v2`, the README's "Where it stands",
 the launch checklist, the rules page's calls and its table as shown, the hold rule, and the view edits after kappa.
-The plain-words test also reads `docs/labeling.md`, outside its two rubric blocks."""
+The plain-words test also reads `docs/labeling.md`, outside its two rubric blocks, and two gate files that freeze at
+`v2`: `src/gate/final_labels.py` and `src/gate/metrics.py`, their quoted text included."""
 
 import re
 
@@ -12,6 +13,7 @@ README = (REPO_ROOT / "README.md").read_text()
 CHECKLIST_PATH = REPO_ROOT / "docs" / "launch_checklist.md"
 RULES = (REPO_ROOT / "docs" / "checker_rules.md").read_text()
 LABELING = (REPO_ROOT / "docs" / "labeling.md").read_text()
+CODE = tuple((REPO_ROOT / "src" / "gate" / name).read_text() for name in ("final_labels.py", "metrics.py"))
 
 
 # The rules page's table, as shown to Aakash on Dec 8 (critique 7, #CL5): each call's number, what the checker does,
@@ -105,7 +107,7 @@ def test_where_it_stands_says_kappa_is_done():
 def test_the_launch_checklist_holds_each_line_of_critique_7_item_9():
     text = CHECKLIST_PATH.read_text()
     items = [line for line in text.splitlines() if line.startswith("- [ ] ")]
-    assert len(items) == 8
+    assert len(items) == 9 and items[-1] == LEDGER_LINE  # item 9's eight, then the ledger line
     want = {
         "the free limits, with the date they were last checked": ("free limits", "`docs/limits.md`, line 3",
                                                                   "`configs/free_models.yaml`"),
@@ -137,12 +139,27 @@ def test_the_checklist_points_at_what_is_there():
         assert (REPO_ROOT / "src" / "gate" / f"{module}.py").exists(), module
 
 
+# The launch checklist's last line under "After the run", word for word (DEVIATIONS.md, 2026-12-18; Aakash, Dec 24).
+LEDGER_LINE = ("- [ ] **Commit the ledger before the scores.** The scores refuse unless `data/ledger.csv` and "
+               "`configs/sealed.yaml` are exactly as committed (`DEVIATIONS.md`, 2026-12-18).")
+
+
+def test_the_checklist_ends_with_committing_the_ledger_before_the_scores():
+    """The scores refuse unless the ledger and the task list are exactly as committed (gate.metrics), so the
+    checklist's last line under "After the run", the page's last section, says to commit them first."""
+    text = CHECKLIST_PATH.read_text()
+    after = text.split("\n## After the run\n", 1)[1]
+    assert "\n## " not in after and after.endswith("\n" + LEDGER_LINE + "\n") and text.count(LEDGER_LINE) == 1
+
+
 def test_the_new_words_are_plain():
     for text in (CHECKLIST_PATH.read_text(), _step(5), _step(6), _step(8), _step(9),
-                 README.split("**Where it stands:**", 1)[1], RULES, _outside_rubric_blocks(LABELING)):
+                 README.split("**Where it stands:**", 1)[1], RULES, _outside_rubric_blocks(LABELING), *CODE):
         assert "\u2014" not in text and "\u2013" not in text
-        # Name Aakash, or say "you". A quoted chat line, such as the rules page's "OK, she agrees.", is left alone.
-        assert not re.search(r"\b(he|his|him|she|her|hers)\b", re.sub(r'"[^"\n]*"', '""', text), re.I)
+        # Name Aakash, or say "you". A quoted chat line, such as the rules page's "OK, she agrees.", is left alone
+        # in the docs. The code files quote no chat line, so they are read whole, their messages included.
+        plain = text if text in CODE else re.sub(r'"[^"\n]*"', '""', text)
+        assert not re.search(r"\b(he|his|him|she|her|hers)\b", plain, re.I)
 
 
 def test_the_rules_page_says_its_calls_were_shown_before_kappa():

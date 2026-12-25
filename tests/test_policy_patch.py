@@ -968,6 +968,117 @@ def test_the_three_rows_after_the_money_row_are_ones_the_v1_to_v2_check_takes(tm
             runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
 
 
+# The row for locking the scores (DEVIATIONS.md, 2026-12-18), byte for byte as Aakash approved its words on Dec 24.
+LOCK_ROW = (
+    "| 2026-12-18 | The scores open once, the way kappa did (PREREG.md sections 5 and 7; DEVIATIONS.md, "
+    "2026-12-15; `docs/labeling.md`, `src/gate/final_labels.py`, `src/gate/metrics.py`, `src/gate/runner.py`) | "
+    "After the scores open, a second look can still be recorded and pushed, the checker can run again, and "
+    "`gate.metrics final` can run again. Each run of the scores overwrites `data/results/final.json`, which does "
+    "not record the commit or the files it read. The `v2` checks read the tag wherever it points at scoring time. "
+    "| The scores open once. A second look is refused once tau2's reviewer output, `data/review/final.jsonl`, is "
+    "on origin/main. The checker runs once on the final run, and its output is committed at once: a second run is "
+    "refused once `data/checker/final.jsonl` was ever committed. `gate.metrics final` runs once: it needs its "
+    "inputs committed, writes the commit and the SHA-256 of the labels, the checker's output and the reviewer's "
+    "output into `data/results/final.json`, prints nothing from the result, and is refused for good once that file "
+    "was ever committed. The final run records the commit `v2` points to when it first starts, and the scores are "
+    "refused if `v2` points anywhere else. That runner change records a commit, and the run refuses to resume if "
+    "`v2` has moved since. Neither changes a conversation. The procedure is kappa's: compute the scores, commit "
+    "`final.json` at once, push that commit on Aakash's OK, and only then show the decision. The step that shows "
+    "it refuses until `final.json` is on origin/main, and it prints both cross-checks. | Today a redo after the "
+    "scores looks exactly like an honest second look. In a made-up run, one new second look recorded after the "
+    "scores turned NO-GO into GO. After a hand edit of the first pass and a checker rerun, a made-up NO-GO became "
+    "GO with no trace. With the 65% floor edited to 50% and `v2` moved to match, scoring gave GO. The scores "
+    "decide GO, so they get kappa's guard. A mistake found after the reviewer's output is pushed goes in the memo "
+    "and does not change the result. Found in the end-of-phase review (Dec 18, critique 7: PL2, RS2, CS1, CS2, "
+    "CS3). Decided by Aakash on Dec 18 (\"Yes, lock the scores like kappa\"). | Aakash, 2026-12-24 |")
+
+
+def test_the_scores_lock_row_is_one_the_v1_to_v2_check_takes(tmp_path, monkeypatch):
+    """The row for locking the scores (critique 7, B1), as written: dated, approved by Aakash with a date, and right
+    after the template row, as the table's last row. Of the files it names, only `src/gate/runner.py` is a run file.
+    That change goes in the same commit as the row (the 2026-12-15 row, CS1), so `git log v1..v2` ties it to the row,
+    and with the row the v1 to v2 check takes it. Without the row it is refused."""
+    text = (runner.REPO_ROOT / "DEVIATIONS.md").read_text()
+    rows = runner.deviation_rows(text)
+    assert rows.count(LOCK_ROW) == 1 and runner.APPROVED_ROW.match(LOCK_ROW)
+    assert LOCK_ROW.endswith('Decided by Aakash on Dec 18 ("Yes, lock the scores like kappa"). | Aakash, 2026-12-24 |')
+    lines = text.splitlines()
+    at = lines.index(LOCK_ROW)
+    assert lines[at - 1] == TEMPLATE_ROW and lines[at + 1:at + 3] == ["", "## Flagged tau2 issues (not changed)"]
+    what = LOCK_ROW.split(" | ")[1]
+    assert all(f"`{p}`" in what for p in ("docs/labeling.md", "src/gate/final_labels.py", "src/gate/metrics.py",
+                                            "src/gate/runner.py"))
+    assert {p for p in runner.RUN_FILES if f"`{p}`" in LOCK_ROW} == {"src/gate/runner.py"}
+    git = _repo(tmp_path, monkeypatch)
+    repo, spec, none = runner.REPO_ROOT, _final_spec(), tmp_path / "none.csv"
+    git("tag", "v1")
+    _v2_files(git, repo)
+    change = "# the final run records where `v2` points\n"
+    _commit(git, repo, "src/gate/runner.py", change)  # without its row
+    git("tag", "v2")
+    with pytest.raises(SystemExit, match="added between `v1` and `v2`: src/gate/runner.py"):
+        runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
+    git("reset", "-q", "--hard", "HEAD~1")
+    (repo / "src" / "gate" / "runner.py").write_text(change)
+    (repo / "DEVIATIONS.md").write_text(deviations(LOCK_ROW))
+    git("add", "src/gate/runner.py", "DEVIATIONS.md")
+    git("commit", "-qm", "lock the scores: the runner change with its row")
+    git("tag", "-f", "v2")
+    assert runner.new_approved_deviations() == [LOCK_ROW]
+    assert git("log", "--format=%s", "v1..v2", "--", "src/gate/runner.py") == git(
+        "log", "--format=%s", "v1..v2", "--", "DEVIATIONS.md") == "lock the scores: the runner change with its row"
+    with pytest.raises(SystemExit, match="no finished sealed baseline"):  # past the v1 to v2 check
+        runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
+
+
+@pytest.mark.parametrize("tag", [("tag",), ("tag", "-a", "-m", "v2")], ids=["plain", "annotated"])
+def test_the_final_runs_record_holds_where_v2_points_and_a_resume_refuses_if_v2_moved(tmp_path, monkeypatch, tag):
+    """DEVIATIONS.md, 2026-12-18 (critique 7, #CS3): at the final run's first start its record holds the commit `v2`
+    points to (v2_commit), as its last key, and nothing else in it changes. A resume refuses if `v2` moved since,
+    even with every run file the same, and if the record gives no such commit. Other runs' records are as before,
+    and their resumes never ask for one. `v2` will be annotated, like `prereg` and `v1`: the record holds the
+    commit, never the tag itself, so each step runs with a plain and with an annotated `v2`."""
+    import yaml
+
+    git = _repo(tmp_path, monkeypatch)
+    repo = runner.REPO_ROOT
+    git("tag", "v1")
+    state = {"git_commit": git("rev-parse", "HEAD"), "git_dirty": False, "tau2_commit": "y"}
+    baseline = runner.RunSpec.model_validate({
+        "run_id": "v1-baseline", "purpose": "t", "split": "test", "stage": "baseline",
+        "agent": {"model": "gemini/gemma-4-31b-it"}, "user": {"model": "gemini/gemini-3.5-flash-lite"}})
+    before = runner.resolved_record(baseline, ["5"], state, "p", "a")
+    assert list(before)[-1] == "agent_sha256"
+    _v2_files(git, repo)
+    git(*tag, "v2")
+    v2 = git("rev-parse", "v2^{commit}")
+    assert (git("rev-parse", "refs/tags/v2") != v2) == ("-a" in tag)  # an annotated tag is not its commit
+    state = {**state, "git_commit": git("rev-parse", "HEAD")}
+    assert list(runner.resolved_record(baseline, ["5"], state, "p", "a")) == list(before)  # no v2_commit
+    record = runner.resolved_record(_final_spec(), ["5"], state, "p", "a")
+    assert record["v2_commit"] == v2 and list(record) == list(before) + ["v2_commit"]
+    resolved = repo / "configs" / "final.resolved.yaml"
+    resolved.write_text(yaml.safe_dump(record, sort_keys=False))
+    runner.check_resume_code(resolved)  # `v2` where it was at the first start
+    _commit(git, repo, "memo/memo_final.md", "# the memo\n")  # not a run file
+    runner.check_resume_code(resolved)
+    git(*tag, "-f", "v2")  # moved to the memo commit, where no run file differs
+    assert not git("diff", "--name-only", v2, "v2", "--", *runner.RUN_FILES)
+    moved = ("^Refusing to resume: `v2` does not point to the commit it pointed to when this final run first started "
+             r"\(v2_commit in its record\)\. The scores are refused if `v2` moved \(DEVIATIONS\.md, 2026-12-18\)\.$")
+    with pytest.raises(SystemExit, match=moved):
+        runner.check_resume_code(resolved)
+    git(*tag, "-f", "v2", v2)  # back where it was
+    runner.check_resume_code(resolved)
+    resolved.write_text(yaml.safe_dump({k: v for k, v in record.items() if k != "v2_commit"}, sort_keys=False))
+    with pytest.raises(SystemExit, match=moved):
+        runner.check_resume_code(resolved)
+    git(*tag, "-f", "v2")
+    base = repo / "configs" / "v1-baseline.resolved.yaml"
+    base.write_text(yaml.safe_dump({**before, "git_commit": git("rev-parse", "HEAD")}, sort_keys=False))
+    runner.check_resume_code(base)
+
+
 def test_an_old_deviation_row_edited_after_v1_is_refused(tmp_path, monkeypatch):
     """Rows are only ever added. An edited old row would otherwise read as a new one (DEVIATIONS.md, 2026-12-04)."""
     git = _repo(tmp_path, monkeypatch)

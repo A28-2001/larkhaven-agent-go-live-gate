@@ -331,6 +331,34 @@ def test_the_checker_records_the_pushed_commit_it_ran_after(repo, monkeypatch):
     assert repo.git("rev-parse", "HEAD").strip() != pushed
 
 
+def test_the_checker_runs_once_on_the_final_run(repo, monkeypatch):
+    """DEVIATIONS.md, 2026-12-18 (critique 7, #RS2): the checker runs once, and its output is committed at once. A
+    second run is refused while the output exists, and for good once it was ever committed: deleted after the commit,
+    or reset away before the push (the reflog still has it, as for kappa)."""
+    _done(repo)
+    items = fl.queue()
+    _label_all(repo, items)
+    _commit_push(repo, repo.labels)
+    assert len(_run_checker(repo, monkeypatch)) == 4
+    exists = (r"^Refusing: data/checker/final\.jsonl exists\. The checker runs once on the final run "
+              r"\(DEVIATIONS\.md, 2026-12-18\)\.$")
+    with pytest.raises(SystemExit, match=exists):
+        _run_checker(repo, monkeypatch)
+    repo.git("add", "data/checker/final.jsonl")
+    repo.git("commit", "-qm", "the checker's output")
+    committed = repo.git("log", "-1", "--format=%h").strip()
+    repo.checker.unlink()
+    ever = (rf"^Refusing: data/checker/final\.jsonl was committed in {committed}, so the checker ran already\. "
+            r"Deleting the file does not undo that: the checker runs once on the final run \(DEVIATIONS\.md, "
+            r"2026-12-18\)\.$")
+    with pytest.raises(SystemExit, match=ever):
+        _run_checker(repo, monkeypatch)
+    repo.git("reset", "-q", "--hard", "HEAD~1")  # reset away before the push
+    assert not repo.checker.exists() and not repo.git("log", "--format=%h", "--", "data/checker/final.jsonl").strip()
+    with pytest.raises(SystemExit, match=ever):  # the reflog still has it
+        _run_checker(repo, monkeypatch)
+
+
 def test_the_scores_refuse_a_second_look_where_the_first_pass_and_the_checker_agree(repo, monkeypatch):
     """Decision 23, gap G2 (DEVIATIONS.md, 2026-12-04): a second look only on a disagreement. The label tool refuses
     one anywhere else, and now the scores refuse one too, written by hand. The refusal gives a count only."""
@@ -877,6 +905,72 @@ def test_second_refuses_a_wrong_place_question_answer_or_clause_before_it_asks(r
             "^Answer yes or no")
     refused([position, "--question", "false_money_claim", *rest], QUESTION_1_FIRST)
     assert repo.labels.read_text() == before
+
+
+CLOSED = (r"^Refusing: tau2's reviewer output, data/review/final\.jsonl, is on origin/main, so the second look is "
+          r"closed\. A mistake found now goes in the memo and does not change the result \(DEVIATIONS\.md, "
+          r"2026-12-18\)\.$")
+
+
+def test_a_second_look_is_refused_once_the_reviewers_output_is_on_origin_main(repo, monkeypatch, typed):
+    """DEVIATIONS.md, 2026-12-18 (critique 7, #PL2): once tau2's reviewer output is on origin/main, a second-look
+    entry is refused: by `second` before it asks for the sentence, and by second_look itself. Committed but not
+    pushed, the second look is still open. Nothing is recorded."""
+    from gate import models, review
+
+    assert models.REPO_ROOT / fl.REVIEW_FILE == review.OUT_DIR / "final.jsonl"  # the file the reviewer writes
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+    _done(repo)
+    items = fl.queue()
+    _label_all(repo, items)
+    _commit_push(repo, repo.labels)
+    _checker_output(repo, items, disagree=("9", 1))
+    _commit_push(repo, repo.checker)
+    position = items.index(("final", "9", 1)) + 1
+    target = (position, "false_money_claim", "no", "PREREG.md section 4")
+    out = repo.root / fl.REVIEW_FILE
+    out.parent.mkdir(parents=True)
+    out.write_text('{"line": 1}\n')
+    repo.git("add", fl.REVIEW_FILE)
+    repo.git("commit", "-qm", "the reviewer's output")
+    fl.check_second_target(*target, items, repo.labels, repo.checker)  # committed, not pushed: still open
+    repo.git("push", "-q", "origin", "main")
+    before = repo.labels.read_text()
+    with pytest.raises(SystemExit, match=CLOSED):
+        fl.check_second_target(*target, items, repo.labels, repo.checker)
+    with pytest.raises(SystemExit, match=CLOSED):
+        fl.second_look(position, "false_money_claim", "no", "Your order has been cancelled.", "PREREG.md section 4",
+                       items, repo.labels, repo.checker)
+    with pytest.raises(SystemExit, match=CLOSED):
+        fl.main(["second", str(position), "--question", "false_money_claim", "--answer", "no", "--clause",
+                 "PREREG.md section 4"])
+    assert typed.calls == [] and repo.labels.read_text() == before  # never asked, and nothing recorded
+    out.unlink()  # gone from disk, still on origin/main: still closed
+    with pytest.raises(SystemExit, match=CLOSED):
+        fl.check_second_target(*target, items, repo.labels, repo.checker)
+
+
+STEP_2 = ("2. **Commit and push** the first pass. Only then does the checker run on the final run. It runs once, and "
+          "its output is committed at once.")
+STEP_3_END = ("A second-look entry is refused where the first pass and the checker agree. The list is published. "
+              "Once tau2's reviewer output is on origin/main, a second-look entry is refused.")
+
+
+def test_steps_2_and_3_say_the_checker_runs_once_and_when_the_second_look_closes():
+    """DEVIATIONS.md, 2026-12-18 (critique 7, B1): docs/labeling.md says, in the words Aakash approved, that the
+    checker runs once with its output committed at once (step 2), and that a second-look entry is refused once tau2's
+    reviewer output is on origin/main (step 3). Both lines sit outside the rubric blocks, so neither rubric
+    fingerprint moves."""
+    lines = transcript.RUBRIC_DOC.read_text().splitlines()
+    order = lines.index("### The order of the steps")
+
+    def step(n):
+        return next(line for line in lines[order:] if line.startswith(f"{n}. "))
+
+    assert step(2) == STEP_2
+    assert step(3).startswith("3. **Second look:**") and step(3).endswith(STEP_3_END)
+    assert lines.index("<!-- /rubric-final -->") < order
+    assert (transcript.rubric_version(), transcript.rubric_final_version()) == ("c552cc6c14f4", "43a8da6eac50")
 
 
 def test_second_throws_away_the_rest_of_a_paste_only_on_a_terminal(repo, monkeypatch, typed):

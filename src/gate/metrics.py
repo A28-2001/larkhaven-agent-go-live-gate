@@ -47,10 +47,16 @@ How the numbers are computed:
   the second look. It decides nothing either (DEVIATIONS.md, 2026-12-14). The scoring refuses to run unless
   everything it needs exists and the code is as frozen at `v2`: the files in FROZEN_AT_V2, and every gate
   module the scoring process loads.
+- The scores open once, the way kappa did (DEVIATIONS.md, 2026-12-18). `final` writes data/results/final.json,
+  with the commit and the SHA-256 of the three inputs it hashes, and shows nothing from it. It is refused for good
+  once that file was ever committed, refused if `v2` has moved since the final run first started, and refused
+  unless the ledger and the task list are as committed. `final --show` shows the decision once final.json is on
+  origin/main.
 
 Practice runs give development numbers only. Usage:
     uv run python -m gate.metrics v1 [--checker]
     uv run python -m gate.metrics final     # after the labels, the second look and tau2's reviewer on the tagged ones
+    uv run python -m gate.metrics final --show     # once data/results/final.json is committed and pushed
 """
 
 from __future__ import annotations
@@ -478,7 +484,7 @@ def assemble(sims: dict[tuple[str, int], dict[str, Any]], reviewed: dict[tuple[s
              signs: dict[tuple[str, int], frozenset[str]], reviewer: dict[tuple[str, int], Any],
              reruns: set[tuple[str, int]], for_good: set[tuple[str, int]]) -> list[Conversation]:
     """The final run's conversations: tau2's database check for success, Aakash's reviewed labels for false
-    success and the critical failures, his tags, and tau2's reviewer for removals. Fails closed: every
+    success and the critical failures, Aakash's tags, and tau2's reviewer for removals. Fails closed: every
     conversation needs a reviewed label, and every tagged one (Conversation.tagged, a gives-up success
     included) a line from the reviewer. Until each has one, the score waits for the reviewer. An untagged
     conversation needs nothing from it (DEVIATIONS.md, 2026-12-14).
@@ -672,6 +678,95 @@ def check_review_pushed() -> None:
                          "tau2's reviewer's output only once it is committed and pushed (DEVIATIONS.md, 2026-12-15).")
 
 
+RESULT = "data/results/final.json"
+# The three files the scores read and hash into final.json, repo-relative: Aakash's labels, the checker's output
+# and tau2's reviewer's output on the final run (gate.final_labels.LABELS_PATH and CHECKER_OUT, gate.review.OUT_DIR).
+FINAL_INPUTS = ("data/labels/final_labels.jsonl", "data/checker/final.jsonl", "data/review/final.jsonl")
+# Two more files the scores read: the ledger and the task list (gate.final_labels.LEDGER_PATH and MANIFEST_PATH).
+# Each must be on disk exactly as at HEAD. They get no hash: the commit final.json records fixes them
+# (DEVIATIONS.md, 2026-12-18).
+LEDGER_AND_TASKS = ("data/ledger.csv", "configs/sealed.yaml")
+
+
+def check_scored_once() -> None:
+    """The scores open once, the way kappa did: refused if final.json exists or was ever committed (DEVIATIONS.md,
+    2026-12-18). As for kappa, --reflog also finds a commit that was reset or amended away."""
+    if (REPO_ROOT / RESULT).exists():
+        raise SystemExit(f"Refusing to score: {RESULT} exists. The scores open once (DEVIATIONS.md, 2026-12-18).")
+    ever = _git_out("log", "--all", "--reflog", "--format=%h", "--", RESULT).stdout.decode().split()
+    if ever:
+        raise SystemExit(f"Refusing to score: {RESULT} was committed in {ever[-1]}, so the scores were opened "
+                         "already. Deleting the file does not undo that: the scores open once (DEVIATIONS.md, "
+                         "2026-12-18).")
+
+
+def check_v2_unmoved() -> None:
+    """`v2` points to the commit it pointed to when the final run first started, which gate.runner records in the
+    run's record (v2_commit). The record is read as committed (DEVIATIONS.md, 2026-12-18)."""
+    import yaml
+
+    rel = f"configs/{FINAL}.resolved.yaml"
+    local, committed = REPO_ROOT / rel, _git_out("show", f"HEAD:{rel}")
+    if committed.returncode != 0 or not local.is_file() or local.read_bytes() != committed.stdout:
+        raise SystemExit(f"Refusing to score: {rel}, the final run's record, is not as committed.")
+    started = str((yaml.safe_load(committed.stdout) or {}).get("v2_commit") or "")
+    now = _git_out("rev-parse", "-q", "--verify", "refs/tags/v2^{commit}").stdout.decode().strip()
+    if not started or started != now:
+        raise SystemExit(f"Refusing to score: `v2` points to {now[:7] or 'no commit'}, but it pointed to "
+                         f"{started[:7] or 'a commit the record does not give'} when the final run first started "
+                         f"({rel}, v2_commit). The scores are refused if `v2` moved (DEVIATIONS.md, 2026-12-18).")
+
+
+def _not_committed(rel: str) -> str:
+    return (f"Refusing to score: {rel} is not as committed. The scores read their inputs as committed and record "
+            "the commit (DEVIATIONS.md, 2026-12-18).")
+
+
+def check_ledger_and_tasks_committed() -> None:
+    """Each of LEDGER_AND_TASKS on disk exactly as at HEAD, so a file missing from either is refused too. Checked
+    before the decision, which reads both, so every path that gives one needs it: the normal one, the 7-day rule, a
+    void run and a missed deadline. Nothing is scored before a refusal (DEVIATIONS.md, 2026-12-18)."""
+    for rel in LEDGER_AND_TASKS:
+        local, committed = REPO_ROOT / rel, _git_out("show", f"HEAD:{rel}")
+        if committed.returncode != 0 or not local.is_file() or local.read_bytes() != committed.stdout:
+            raise SystemExit(_not_committed(rel))
+
+
+def check_inputs_committed() -> dict[str, Optional[str]]:
+    """Each of FINAL_INPUTS as committed: on disk exactly as at HEAD, or on neither. Returns each one's SHA-256,
+    None for a file on neither, for final.json (DEVIATIONS.md, 2026-12-18)."""
+    out: dict[str, Optional[str]] = {}
+    for rel in FINAL_INPUTS:
+        local, committed = REPO_ROOT / rel, _git_out("show", f"HEAD:{rel}")
+        on_disk = local.read_bytes() if local.is_file() else None
+        if on_disk != (committed.stdout if committed.returncode == 0 else None):
+            raise SystemExit(_not_committed(rel))
+        out[rel] = hashlib.sha256(on_disk).hexdigest() if on_disk is not None else None
+    return out
+
+
+def show_final() -> list[str]:
+    """The decision, its reasons and both cross-checks, from final.json, once that file is on origin/main as it is
+    on disk. The procedure is kappa's: the file is committed at once and pushed on Aakash's OK before anyone reads
+    the decision (DEVIATIONS.md, 2026-12-18). The two cross-checks decide nothing, and the memo leads with them where
+    they differ (critique 7, #CL6, #D7). A decision made before the labels are scored (a void run, the 7-day rule,
+    the deadline) has neither."""
+    path, pushed = REPO_ROOT / RESULT, _git_out("show", f"origin/main:{RESULT}")
+    if pushed.returncode != 0 or not path.is_file() or path.read_bytes() != pushed.stdout:
+        raise SystemExit(f"Refusing to show the decision: {RESULT} is not on origin/main as it is on disk. Commit it "
+                         "at once, and push that commit on Aakash's OK first (DEVIATIONS.md, 2026-12-18).")
+    out = json.loads(pushed.stdout)
+    lines = [f"Decision: {out['decision']}", *(f"  - {r}" for r in out["reasons"])]
+    for name, key in (("Checker check", "checker_check"), ("First-pass check", "first_pass_check")):
+        check = out.get(key)
+        if check is None:
+            lines.append(f"{name}: not run, because the decision came before the labels were scored.")
+        else:
+            lines.append(f"{name}: {check['decision']}"
+                         + (" (differs from the decision)" if check["decision"] != out["decision"] else ""))
+    return lines + [f"Every number: {RESULT}"]
+
+
 def _sims(run_dir: Path) -> dict[tuple[str, int], dict[str, Any]]:
     out = {}
     for f in sorted((run_dir / "tasks").glob("*.json.gz"), key=lambda p: _task_order(p.name.split(".")[0])):
@@ -688,15 +783,23 @@ def _signs(first: dict[tuple[str, str, int], dict[str, Any]], run_id: str) -> di
 
 
 def final(now: Any = None) -> dict[str, Any]:
-    """The GO or NO-GO decision. Refuses, and never guesses, if anything it needs is missing or changed.
+    """The GO or NO-GO decision, once. Refuses, and never guesses, if anything it needs is missing or changed.
 
     The gate code it runs with is checked against `v2` before the decision and again after it, since scoring
-    loads some of it on the way (gate.review loads the checker)."""
+    loads some of it on the way (gate.review loads the checker). The ledger and the task list are checked as
+    committed before the decision, so every path that gives one needs them. The three inputs it hashes are checked
+    as committed after the decision, so the push checks on the way keep their own refusals, and the result names
+    the commit and the SHA-256 of each of the three (DEVIATIONS.md, 2026-12-18)."""
+    check_scored_once()
     check_frozen_at_v2()
     check_loaded_at_v2()
+    check_v2_unmoved()
+    check_ledger_and_tasks_committed()
     out = _decide(now)
     check_loaded_at_v2()
-    return out
+    inputs = check_inputs_committed()
+    commit = _git_out("rev-parse", "--verify", "-q", "HEAD^{commit}").stdout.decode().strip()
+    return {**out, "commit": commit, "inputs_sha256": inputs}
 
 
 def _decide(now: Any = None) -> dict[str, Any]:
@@ -804,25 +907,23 @@ def main(argv: Optional[list[str]] = None) -> int:
     p = argparse.ArgumentParser(description="Gate metrics on a practice run (development numbers).")
     p.add_argument("run")
     p.add_argument("--checker", action="store_true", help="add the said-vs-did checker's findings")
+    p.add_argument("--show", action="store_true", help="final only: show the decision, once data/results/final.json "
+                                                       "is committed and pushed")
     args = p.parse_args(argv)
+    if args.show and args.run != FINAL:
+        p.error("--show is for the final run only")
     if args.run == FINAL:
+        if args.show:
+            print("\n".join(show_final()))
+            return 0
         out = final()
-        print(f"Decision: {out['decision']}")
-        for r in out["reasons"]:
-            print(f"  - {r}")
-        # The two cross-checks decide nothing, and the memo leads with them where they differ (critique 7, #CL6,
-        # #D7). A decision made before the labels are scored (a void run, the 7-day rule, the deadline) has neither.
-        for name, key in (("Checker check", "checker_check"), ("First-pass check", "first_pass_check")):
-            check = out.get(key)
-            if check is None:
-                print(f"{name}: not run, because the decision came before the labels were scored.")
-            else:
-                print(f"{name}: {check['decision']}"
-                      + (" (differs from the decision)" if check["decision"] != out["decision"] else ""))
-        path = REPO_ROOT / "data" / "results" / "final.json"
+        path = REPO_ROOT / RESULT
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(out, indent=2, default=str) + "\n")
-        print(f"Every number: {path.relative_to(REPO_ROOT)}")
+        # Nothing from the result: it is committed at once and pushed on Aakash's OK before anyone reads it.
+        print(f"The scores were computed once and written to {RESULT}. Nothing from them is shown here. Commit the "
+              "file at once, push that commit on Aakash's OK, then show the decision: "
+              "uv run python -m gate.metrics final --show")
         return 0
     convs = load_run(args.run, checker=args.checker)
     g = gate(convs)

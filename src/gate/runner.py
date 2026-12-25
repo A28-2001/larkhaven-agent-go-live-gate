@@ -660,19 +660,26 @@ def check_loaded_modules() -> None:
 
 
 def check_resume_code(resolved_path: Path) -> None:
-    """A sealed run resumes only if the files that decide what it does are unchanged since it started.
+    """A sealed run resumes only if the files that decide what it does are unchanged since it started. The final
+    run also resumes only while `v2` points to the commit it pointed to at the first start (DEVIATIONS.md,
+    2026-12-18).
 
     Other commits (labels, analysis, the memo) may come in between: a long run spans several days.
     """
     if not resolved_path.exists():
         return
-    start = (yaml.safe_load(resolved_path.read_text()) or {}).get("git_commit")
+    record = yaml.safe_load(resolved_path.read_text()) or {}
+    start = record.get("git_commit")
     if not start or not _git_ok("cat-file", "-e", f"{start}^{{commit}}"):
         raise SystemExit("Refusing to resume: the commit this sealed run started on is not in the repo.")
     changed = _git("diff", "--name-only", start, "HEAD", "--", *RUN_FILES)
     if changed:
         raise SystemExit("Refusing to resume: files that decide what a run does changed since this sealed run "
                          f"started: {', '.join(changed.split())}")
+    if record.get("stage") == "final" and (not record.get("v2_commit") or record.get("v2_commit") != v2_commit()):
+        raise SystemExit("Refusing to resume: `v2` does not point to the commit it pointed to when this final run "
+                         "first started (v2_commit in its record). The scores are refused if `v2` moved "
+                         "(DEVIATIONS.md, 2026-12-18).")
 
 
 def check_tau2_data_dir() -> None:
@@ -914,13 +921,20 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def v2_commit() -> str:
+    """The commit the `v2` tag points to, or "" if there is no such tag."""
+    return _git("rev-parse", "-q", "--verify", "refs/tags/v2^{commit}")
+
+
 def resolved_record(spec: RunSpec, task_ids: list[str], state: dict[str, Any],
                     policy_sha256: Optional[str] = None, agent_digest: Optional[str] = None) -> dict[str, Any]:
     """The run's resolved config. policy_sha256 is the hash of the bytes the agent was given, and
-    agent_digest the hash of the agent's files (agent_sha256)."""
+    agent_digest the hash of the agent's files (agent_sha256). The final run's record also holds the commit
+    `v2` points to (v2_commit). It is written once, at the first start, and a resume and the scores refuse if
+    `v2` moves (DEVIATIONS.md, 2026-12-18). It changes no conversation."""
     policy_sha256 = policy_sha256 or sha256(REPO_ROOT / spec.policy_file)
     agent_digest = agent_digest or agent_sha256()
-    return {
+    record = {
         "run_id": spec.run_id,
         "purpose": spec.purpose,
         "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
@@ -947,6 +961,9 @@ def resolved_record(spec: RunSpec, task_ids: list[str], state: dict[str, Any],
         "stage": spec.stage,
         "agent_sha256": agent_digest,
     }
+    if spec.stage == "final":
+        record["v2_commit"] = v2_commit()
+    return record
 
 
 # A resume must keep all of these. agent_sha256 refuses a resume with another agent, so a run never

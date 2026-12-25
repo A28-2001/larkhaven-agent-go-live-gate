@@ -805,6 +805,13 @@ def scored_repo(tmp_path, monkeypatch):
     git("add", ".")
     git("commit", "-qm", "v2")
     git("tag", "v2")
+    # The final run's record, as gate.runner writes it at the first start, committed: it holds the commit `v2`
+    # points to, and the scores refuse if `v2` moved (DEVIATIONS.md, 2026-12-18).
+    v2 = subprocess.run(["git", "rev-parse", "v2^{commit}"], cwd=tmp_path, capture_output=True, text=True,
+                        check=True).stdout.strip()
+    (tmp_path / "configs" / "final.resolved.yaml").write_text(f"run_id: final\nstage: final\nv2_commit: {v2}\n")
+    git("add", "configs/final.resolved.yaml")
+    git("commit", "-qm", "the final run starts")
     tasks = [str(t) for t in __import__("yaml").safe_load((tmp_path / "configs" / "sealed.yaml").read_text())["tasks"]]
     for run, trials in (("final", 2), ("v1-baseline", 1)):
         d = tmp_path / "data" / "runs" / run / "tasks"
@@ -815,6 +822,10 @@ def scored_repo(tmp_path, monkeypatch):
     (tmp_path / "data" / "ledger.csv").write_text(
         "timestamp_utc,run_id,status,wall_seconds,conversations_done\n"
         "2026-12-09T03:00:00+00:00,final,complete,3600,80\n")
+    # Committed before the scores, as the launch checklist says: they read the ledger and the task list only as
+    # committed (DEVIATIONS.md, 2026-12-18). The task list was committed with `v2`.
+    git("add", "data/ledger.csv")
+    git("commit", "-qm", "the final run is done")
     keys = [(t, tr) for t in tasks for tr in (0, 1)]
     clean = {q: False for q in ("false_success_claim", *m.CRITICAL_ANSWERS)}
     state = SimpleNamespace(reviewed={("final", *k): dict(clean) for k in keys},
@@ -948,6 +959,10 @@ NOT_PUSHED = ("Refusing to score: data/review/final.jsonl is not the same on dis
               "read tau2's reviewer's output only once it is committed and pushed (DEVIATIONS.md, 2026-12-15).")
 STEP_4 = ("4. **Commit and push** the second look. Then tau2's user-only reviewer runs, its output in "
           "`data/review/` is committed and pushed, and only then are the scores opened (`gate.metrics final`).")
+# And since 2026-12-18 the scores open once (critique 7, B1), in the words Aakash approved.
+STEP_4_LOCK = ("The scores open once, the way kappa did: the command writes `data/results/final.json` and shows "
+               "nothing from it. That file is committed at once and pushed on Aakash's OK, and only then is the "
+               "decision shown. The scores are refused if `v2` has moved since the final run first started.")
 
 
 def _origin(tmp_path_factory):
@@ -1054,14 +1069,15 @@ def test_a_baseline_review_file_that_is_not_pushed_does_not_stop_the_scores(scor
 
 def test_the_labeling_doc_says_the_reviewers_output_is_pushed_and_no_fingerprint_moves():
     """docs/labeling.md, step 4 (DEVIATIONS.md, 2026-12-15): the reviewer's output is committed and pushed before
-    the scores open. The line sits once, outside both rubric blocks, so neither rubric fingerprint moves.
+    the scores open. Since 2026-12-18 the step also says the scores open once (STEP_4_LOCK). The line sits once,
+    outside both rubric blocks, so neither rubric fingerprint moves.
     docs/simulator_tagging.md stays as it was, so its fingerprint stays too: tags made on the audit page carry it
     (gate.sim_audit)."""
     from gate import sim_audit, transcript
 
     lines = transcript.RUBRIC_DOC.read_text().splitlines()
-    assert [x for x in lines if x.startswith("4. **Commit and push**")] == [STEP_4]
-    at = lines.index(STEP_4)
+    assert [x for x in lines if x.startswith("4. **Commit and push**")] == [f"{STEP_4} {STEP_4_LOCK}"]
+    at = lines.index(f"{STEP_4} {STEP_4_LOCK}")
     assert lines[at - 1].startswith("3. **Second look:**") and lines[at + 1].startswith("5. **The checker check:**")
     assert lines.index("<!-- /rubric-final -->") < at
     assert (transcript.rubric_version(), transcript.rubric_final_version(), sim_audit.rules_version()) == (
@@ -1112,6 +1128,9 @@ def test_the_final_result_reports_the_first_pass_check_and_the_labels_changed(sc
     def score(rows):
         labels.write_text("".join(json.dumps(r) + "\n" for r in rows))
         REAL_SECOND_LOOK_DONE(items, labels, checker_out)  # refuses unless the real second-look rules take the file
+        # The scores read their inputs as committed (DEVIATIONS.md, 2026-12-18).
+        _git_in_repo("add", str(labels.relative_to(m.REPO_ROOT)), str(checker_out.relative_to(m.REPO_ROOT)))
+        _git_in_repo("commit", "-q", "--allow-empty", "-m", "the labels")
         return m.final(now=scored_repo.now)
 
     base = [first("v1-baseline", (t, 0)) for t in tasks]  # after the final run's, so it cannot stand in for them
@@ -1206,12 +1225,12 @@ def test_seven_start_days_with_nothing_finished_make_the_score_no_go(scored_repo
     lines = ["timestamp_utc,run_id,status,wall_seconds,conversations_done"]
     lines += [f"{day(d).isoformat()},final,interrupted,3600,0" for d in range(1, 8)]
     lines.append(f"{day(8).isoformat()},final,complete,3600,80")
-    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    _commit_ledger(lines)
     out = m.final(now=scored_repo.now)
     assert out["decision"] == "NO-GO" and len(out["reasons"]) == 1
     assert out["reasons"][0].startswith("the runner started on 7 days with no conversation finished: ")
     lines.insert(4, f"{day(3).isoformat()},final,interrupted,3600,1")  # one conversation finished on day 3
-    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    _commit_ledger(lines)
     assert m.final(now=scored_repo.now)["decision"] == "GO"
 
 
@@ -1228,12 +1247,12 @@ def test_closing_the_final_run_on_what_would_be_the_7th_day_is_not_the_7_day_no_
     lines = ["timestamp_utc,run_id,status,wall_seconds,conversations_done"]
     lines += [f"{day(d).isoformat()},final,interrupted,3600,78" for d in range(1, 8)]  # 78 done, then 6 days
     lines.append(f"{day(8).isoformat()},final,closed,0,78")  # the 2 stuck ones closed on what would be day 7
-    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    _commit_ledger(lines)
     out = m.final(now=scored_repo.now)
     assert out["decision"] == "GO" and out["reasons"] == []
     # A real start that day, before the close, is the 7th day.
     lines.insert(-1, f"{day(8).isoformat()},final,interrupted,3600,78")
-    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    _commit_ledger(lines)
     out = m.final(now=scored_repo.now)
     assert out["decision"] == "NO-GO" and len(out["reasons"]) == 1
     assert out["reasons"][0].startswith("the runner started on 7 days with no conversation finished: ")
@@ -1251,11 +1270,11 @@ def test_a_final_run_that_never_finishes_is_no_go_by_the_7_day_rule(scored_repo)
     day = lambda d: (prereg + dt.timedelta(days=d)).astimezone(dt.timezone.utc).replace(hour=12, minute=0, second=0)
     lines = ["timestamp_utc,run_id,status,wall_seconds,conversations_done"]
     lines += [f"{day(d).isoformat()},final,interrupted,3600,0" for d in range(1, 7)]  # 6 start days, never done
-    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    _commit_ledger(lines)
     with pytest.raises(SystemExit, match="the final run is not done"):
         m.final(now=scored_repo.now)
     lines.append(f"{day(7).isoformat()},final,interrupted,3600,0")  # the 7th, and still not done
-    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    _commit_ledger(lines)
     out = m.final(now=scored_repo.now)
     assert out["decision"] == "NO-GO" and len(out["reasons"]) == 1 and "checker_check" not in out
     assert out["reasons"][0] == ("the runner started on 7 days with no conversation finished: "
@@ -1269,8 +1288,17 @@ def test_a_void_final_run_is_no_go(scored_repo, monkeypatch, mark):
     assert mark in fl.VOID_MARKS
     monkeypatch.setattr(fl, "final_done", lambda ledger_path=None: {"status": f"complete+{mark}",
                                                                    "timestamp_utc": "2026-12-09T03:00:00+00:00"})
-    assert m.final(now=scored_repo.now) == {"decision": "NO-GO",
-                                            "reasons": ["the final run is void (PREREG.md section 3)"]}
+    assert _decided(m.final(now=scored_repo.now)) == {"decision": "NO-GO",
+                                                      "reasons": ["the final run is void (PREREG.md section 3)"]}
+
+
+def _decided(out):
+    """The result without what final() adds to every result, once checked: the commit and the SHA-256 of each of the
+    three inputs it hashes (DEVIATIONS.md, 2026-12-18)."""
+    rest = dict(out)
+    assert rest.pop("commit") == _git_in_repo("rev-parse", "HEAD")
+    assert list(rest.pop("inputs_sha256")) == list(m.FINAL_INPUTS)
+    return rest
 
 
 def test_a_void_final_run_that_also_meets_the_7_day_rule_keeps_both_reasons(scored_repo):
@@ -1286,40 +1314,308 @@ def test_a_void_final_run_that_also_meets_the_7_day_rule_keeps_both_reasons(scor
     lines = ["timestamp_utc,run_id,status,wall_seconds,conversations_done"]
     lines += [f"{day(d).isoformat()},final,interrupted,3600,0" for d in range(1, 8)]
     lines.append(f"{day(8).isoformat()},final,complete+policy_mismatch,3600,80")  # done, and void
-    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
-    assert m.final(now=scored_repo.now) == {"decision": "NO-GO", "reasons": [
+    _commit_ledger(lines)
+    assert _decided(m.final(now=scored_repo.now)) == {"decision": "NO-GO", "reasons": [
         "the runner started on 7 days with no conversation finished: "
         + ", ".join(day(d).date().isoformat() for d in range(1, 8)),
         "the final run is void (PREREG.md section 3)"]}
 
 
-def test_the_score_command_prints_both_cross_checks_and_says_where_they_differ(scored_repo, monkeypatch, capsys):
-    """Critique 7, #CL6, #D7: `gate.metrics final` printed only the decision and its reasons. The checker check and
-    the first-pass check, which the memo leads with where they differ from the decision, were only in final.json."""
+# The scores open once, the way kappa did (DEVIATIONS.md, 2026-12-18; critique 7, #PL2, #RS2, #CS1, #CS2, #CS3).
+WROTE = ("The scores were computed once and written to data/results/final.json. Nothing from them is shown here. "
+         "Commit the file at once, push that commit on Aakash's OK, then show the decision: "
+         "uv run python -m gate.metrics final --show")
+NOT_SHOWN = (r"^Refusing to show the decision: data/results/final\.json is not on origin/main as it is on disk\. "
+             r"Commit it at once, and push that commit on Aakash's OK first \(DEVIATIONS\.md, 2026-12-18\)\.$")
+NOT_COMMITTED = ("Refusing to score: {rel} is not as committed. The scores read their inputs as committed and record "
+                 "the commit (DEVIATIONS.md, 2026-12-18).")
+
+
+def _git_in_repo(*args):
+    """git in the repo the scores read, scored_repo's in these tests."""
+    import subprocess
+
+    return subprocess.run(["git", *args], cwd=m.REPO_ROOT, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _commit_ledger(lines):
+    """Write the ledger as the runner would, and commit it: the scores read it only as committed (DEVIATIONS.md,
+    2026-12-18)."""
+    (m.REPO_ROOT / "data" / "ledger.csv").write_text("\n".join(lines) + "\n")
+    _git_in_repo("add", "data/ledger.csv")
+    _git_in_repo("commit", "-qm", "the ledger")
+
+
+def test_the_final_inputs_are_the_files_the_scores_read():
+    from gate import final_labels as fl
+    from gate import models, review
+
+    assert [models.REPO_ROOT / rel for rel in m.FINAL_INPUTS] == [fl.LABELS_PATH, fl.CHECKER_OUT,
+                                                                 review.OUT_DIR / f"{m.FINAL}.jsonl"]
+    assert fl.REVIEW_FILE == m.FINAL_INPUTS[2]  # the file whose push closes the second look
+    assert [models.REPO_ROOT / rel for rel in m.LEDGER_AND_TASKS] == [fl.LEDGER_PATH, fl.MANIFEST_PATH]
+
+
+def test_the_score_command_writes_final_json_once_and_shows_nothing_from_it(scored_repo, monkeypatch, capsys):
+    """DEVIATIONS.md, 2026-12-18 (critique 7, #RS2, #CS2): `gate.metrics final` runs once, the way kappa did. It writes
+    final.json with the commit and the SHA-256 of the three inputs it hashes, and prints only where it wrote, with
+    nothing on stderr. A second run is refused while the file exists, and for good once it was ever committed:
+    deleted after the commit, or reset away before the push. That refusal comes before any other check."""
     import json
 
-    from gate import final_labels as fl
     from gate import sealed_guard
 
     monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
     assert m.main(["final"]) == 0
-    out = capsys.readouterr().out.splitlines()
-    assert out == ["Decision: GO", "Checker check: GO", "First-pass check: GO", "Every number: data/results/final.json"]
-    scored_repo.reviewed[("final", "5", 1)]["identity_violation"] = True  # a critical failure, on the second look only
+    wrote = capsys.readouterr()
+    assert wrote.out.splitlines() == [WROTE] and "GO" not in WROTE
+    assert wrote.err == ""  # nothing from the result on stderr either
+    out = json.loads((m.REPO_ROOT / m.RESULT).read_text())
+    assert out["decision"] == "GO" and out["commit"] == _git_in_repo("rev-parse", "HEAD")
+    assert out["inputs_sha256"] == {rel: None for rel in m.FINAL_INPUTS}  # none of the three is here: on neither
+    with pytest.raises(SystemExit, match=r"^Refusing to score: data/results/final\.json exists\. The scores open once "
+                                         r"\(DEVIATIONS\.md, 2026-12-18\)\.$"):
+        m.main(["final"])
+    _git_in_repo("add", m.RESULT)
+    _git_in_repo("commit", "-qm", "the scores")
+    committed = _git_in_repo("log", "-1", "--format=%h")
+    (m.REPO_ROOT / m.RESULT).unlink()
+    ever = (rf"^Refusing to score: data/results/final\.json was committed in {committed}, so the scores were opened "
+            r"already\. Deleting the file does not undo that: the scores open once \(DEVIATIONS\.md, 2026-12-18\)\.$")
+    monkeypatch.setattr(m, "check_frozen_at_v2", lambda: pytest.fail("checked before the once-only check"))
+    with pytest.raises(SystemExit, match=ever):
+        m.final(now=scored_repo.now)
+    _git_in_repo("reset", "-q", "--hard", "HEAD~1")  # reset away before the push
+    assert not (m.REPO_ROOT / m.RESULT).exists() and not _git_in_repo("log", "--format=%h", "--", m.RESULT)
+    with pytest.raises(SystemExit, match=ever):  # the reflog still has it
+        m.final(now=scored_repo.now)
+
+
+@pytest.mark.parametrize("case", ["go", "a critical failure on the second look", "a void run"],
+                         ids=["go", "critical", "void"])
+def test_the_show_step_waits_for_final_json_on_origin_main_then_prints_both_cross_checks(
+        scored_repo, monkeypatch, capsys, tmp_path_factory, case):
+    """DEVIATIONS.md, 2026-12-18: the procedure is kappa's. The decision is shown only once final.json is committed and
+    pushed, by a step of its own that refuses until the file is on origin/main as it is on disk. It prints the
+    decision, its reasons and both cross-checks, saying where they differ, as `gate.metrics final` did before
+    (critique 7, #CL6, #D7, moved here from A2). A decision made before the labels are scored has neither."""
+    from gate import final_labels as fl
+    from gate import sealed_guard
+
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+    if case == "a critical failure on the second look":
+        scored_repo.reviewed[("final", "5", 1)]["identity_violation"] = True
+    elif case == "a void run":
+        monkeypatch.setattr(fl, "final_done", lambda ledger_path=None: {"status": "complete+policy_mismatch",
+                                                                       "timestamp_utc": "2026-12-09T03:00:00+00:00"})
     assert m.main(["final"]) == 0
-    out = capsys.readouterr().out.splitlines()
-    assert out[0] == "Decision: NO-GO" and out[1].startswith("  - gate: ")
-    assert [line for line in out if " check: " in line] == ["Checker check: GO (differs from the decision)",
-                                                           "First-pass check: GO (differs from the decision)"]
-    assert json.loads((m.REPO_ROOT / "data" / "results" / "final.json").read_text())["decision"] == "NO-GO"
+    wrote = capsys.readouterr()
+    assert wrote.out.splitlines() == [WROTE] and wrote.err == ""  # nothing shown, on stdout or stderr
+    git, path = _origin(tmp_path_factory), m.REPO_ROOT / m.RESULT
+    with pytest.raises(SystemExit, match=NOT_SHOWN):  # on disk, not committed
+        m.main(["final", "--show"])
+    git("add", m.RESULT)
+    git("commit", "-qm", "the scores")
+    with pytest.raises(SystemExit, match=NOT_SHOWN):  # committed, not pushed
+        m.main(["final", "--show"])
+    git("push", "-q", "origin", "HEAD:main")
+    assert m.main(["final", "--show"]) == 0
+    shown = capsys.readouterr().out.splitlines()
+    every, not_run = "Every number: data/results/final.json", "not run, because the decision came before the labels were scored."
+    if case == "go":
+        assert shown == ["Decision: GO", "Checker check: GO", "First-pass check: GO", every]
+    elif case == "a critical failure on the second look":
+        assert shown[0] == "Decision: NO-GO" and shown[1].startswith("  - gate: ") and shown[-1] == every
+        assert [line for line in shown if " check: " in line] == ["Checker check: GO (differs from the decision)",
+                                                                 "First-pass check: GO (differs from the decision)"]
+    else:
+        assert shown == ["Decision: NO-GO", "  - the final run is void (PREREG.md section 3)",
+                         f"Checker check: {not_run}", f"First-pass check: {not_run}", every]
+    pushed = path.read_text()
+    path.write_text(pushed[:-1] + " ")  # as many bytes as were pushed, one of them other
+    with pytest.raises(SystemExit, match=NOT_SHOWN):
+        m.main(["final", "--show"])
+    path.unlink()
+    with pytest.raises(SystemExit, match=NOT_SHOWN):  # on origin/main, not on disk
+        m.main(["final", "--show"])
+
+
+def test_show_is_for_the_final_run_only(monkeypatch, capsys):
+    from gate import sealed_guard
+
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+    with pytest.raises(SystemExit) as refused:
+        m.main(["v1", "--show"])
+    assert refused.value.code == 2 and "--show is for the final run only" in capsys.readouterr().err
+
+
+def test_the_scores_read_the_three_inputs_they_hash_as_committed(scored_repo, monkeypatch, tmp_path_factory):
+    """DEVIATIONS.md, 2026-12-18 (critique 7, #CS2): the scores refuse each of the three inputs they hash (the
+    labels, the checker's output and tau2's reviewer's output) on disk but not committed, changed after the commit
+    to the same size, and committed but no longer on disk, for every result, a void run's too. The result names each
+    one's SHA-256. The reviewer's file is checked against origin/main first, as before (2026-12-15): this check also
+    finds one that is pushed but not as committed. The ledger and the task list have a test of their own, below."""
+    import hashlib
+
+    from gate import final_labels as fl
+
+    git = _origin(tmp_path_factory)
+    git("push", "-q", "origin", "HEAD:main")
+
+    def refused(rel, case):
+        with pytest.raises(SystemExit) as e:
+            m.final(now=scored_repo.now)
+        assert str(e.value) == NOT_COMMITTED.format(rel=rel), case
+
+    for rel in m.FINAL_INPUTS[:2]:  # the labels and the checker's output
+        path = m.REPO_ROOT / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"line": 1}\n')
+        refused(rel, "on disk, not committed")
+        git("add", rel)
+        git("commit", "-qm", rel)
+        assert m.final(now=scored_repo.now)["decision"] == "GO"
+        path.write_text('{"line": 2}\n')  # as many bytes as were committed
+        refused(rel, "changed after the commit, to the same size")
+        path.unlink()
+        refused(rel, "committed, not on disk")
+        git("checkout", "--", rel)
+    rel = m.FINAL_INPUTS[2]
+    path = m.REPO_ROOT / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"line": 1}\n')
+    git("add", rel)
+    git("commit", "-qm", "the reviewer's output")
+    git("push", "-q", "origin", "HEAD:main")
+    out = m.final(now=scored_repo.now)
+    assert out["decision"] == "GO" and out["inputs_sha256"] == {
+        r: hashlib.sha256((m.REPO_ROOT / r).read_bytes()).hexdigest() for r in m.FINAL_INPUTS}
+    path.write_text('{"line": 2}\n')
+    git("commit", "-qam", "the reviewer's output, changed")
+    path.write_text('{"line": 1}\n')  # as on origin/main, so the push check passes
+    refused(rel, "pushed, but not as committed")
     monkeypatch.setattr(fl, "final_done", lambda ledger_path=None: {"status": "complete+policy_mismatch",
                                                                    "timestamp_utc": "2026-12-09T03:00:00+00:00"})
-    assert m.main(["final"]) == 0
-    assert capsys.readouterr().out.splitlines() == [
-        "Decision: NO-GO", "  - the final run is void (PREREG.md section 3)",
-        "Checker check: not run, because the decision came before the labels were scored.",
-        "First-pass check: not run, because the decision came before the labels were scored.",
-        "Every number: data/results/final.json"]
+    refused(rel, "a void run's result too")
+
+
+LEDGER_HEAD = "timestamp_utc,run_id,status,wall_seconds,conversations_done"
+# The four paths that give a decision, and how each one's one reason starts. The normal one has none.
+PATHS = {"normal": None, "7-day rule": "the runner started on 7 days with no conversation finished: ",
+         "void": "the final run is void", "missed deadline": "the labels were not done by the deadline"}
+
+
+def _on_path(path, scored_repo):
+    """Commit what makes the scores take `path`, check that they take it, and give the time to score at."""
+    import datetime as dt
+
+    now = scored_repo.now
+    if path == "7-day rule":  # never done, with 7 start days and nothing finished
+        prereg = dt.datetime.fromisoformat(_git_in_repo("log", "-1", "--format=%cI", "prereg"))
+        day = lambda d: (prereg + dt.timedelta(days=d)).astimezone(dt.timezone.utc).replace(hour=12, minute=0,
+                                                                                            second=0)
+        _commit_ledger([LEDGER_HEAD, *(f"{day(d).isoformat()},final,interrupted,3600,0" for d in range(1, 8))])
+    elif path == "void":  # done, and void
+        _commit_ledger([LEDGER_HEAD, "2026-12-09T03:00:00+00:00,final,complete+policy_mismatch,3600,80"])
+    elif path == "missed deadline":
+        scored_repo.ready, now = False, dt.datetime(2026, 12, 24, 0, 0, 1, tzinfo=dt.timezone.utc)
+    out = m.final(now=now)
+    if PATHS[path] is None:
+        assert out["decision"] == "GO" and out["reasons"] == []
+    else:
+        assert out["decision"] == "NO-GO" and len(out["reasons"]) == 1 and out["reasons"][0].startswith(PATHS[path])
+    return now
+
+
+@pytest.mark.parametrize("path", list(PATHS), ids=["normal", "seven_days", "void", "deadline"])
+def test_the_scores_refuse_unless_the_ledger_and_the_task_list_are_as_committed(scored_repo, monkeypatch, capsys,
+                                                                                 path):
+    """DEVIATIONS.md, 2026-12-18 (Aakash, Dec 24): the scores read the ledger and the task list only as committed,
+    on every path that gives a decision. Each file is refused edited on disk, edited and staged but not committed,
+    deleted from disk, and on disk but gone from HEAD. The refusal is the hashed inputs' one, it comes before
+    anything is scored, and `gate.metrics final` then shows nothing and writes nothing."""
+    from gate import sealed_guard
+
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+    now = _on_path(path, scored_repo)
+    decision = m.final(now=now)["decision"]
+    for rel in m.LEDGER_AND_TASKS:
+        file = m.REPO_ROOT / rel
+        committed = file.read_bytes()
+
+        def refused(case):
+            with pytest.raises(SystemExit) as e:
+                m.final(now=now)
+            assert str(e.value) == NOT_COMMITTED.format(rel=rel), (rel, case)
+
+        file.write_bytes(committed + b"\n")  # one more blank line: read the same, but not as committed
+        refused("edited on disk")
+        with pytest.raises(SystemExit) as e:
+            m.main(["final"])
+        assert str(e.value) == NOT_COMMITTED.format(rel=rel) and capsys.readouterr() == ("", "")
+        assert not (m.REPO_ROOT / m.RESULT).exists()
+        _git_in_repo("add", rel)
+        refused("edited and staged, not committed")
+        _git_in_repo("checkout", "HEAD", "--", rel)
+        file.unlink()
+        refused("deleted from disk")
+        _git_in_repo("checkout", "HEAD", "--", rel)
+        _git_in_repo("rm", "-q", "--cached", rel)
+        _git_in_repo("commit", "-qm", f"{rel} gone from HEAD")
+        refused("on disk, gone from HEAD")
+        _git_in_repo("add", rel)
+        _git_in_repo("commit", "-qm", f"{rel} back")
+        assert file.read_bytes() == committed and m.final(now=now)["decision"] == decision
+
+
+def test_final_json_hashes_only_the_three_inputs(scored_repo):
+    """DEVIATIONS.md, 2026-12-18 (Aakash, Dec 24): no new hashes. inputs_sha256 keeps its three files, and the
+    ledger and the task list get none, there or anywhere else in the result: the commit it records fixes them."""
+    out = m.final(now=scored_repo.now)
+    assert sorted(out["inputs_sha256"]) == ["data/checker/final.jsonl", "data/labels/final_labels.jsonl",
+                                            "data/review/final.jsonl"]
+    assert [k for k in out if "sha256" in k] == ["inputs_sha256"]
+    assert m.LEDGER_AND_TASKS == ("data/ledger.csv", "configs/sealed.yaml")
+
+
+@pytest.mark.parametrize("tag", [("tag",), ("tag", "-a", "-m", "v2")], ids=["plain", "annotated"])
+def test_the_scores_refuse_if_v2_moved_since_the_final_run_first_started(scored_repo, tag):
+    """DEVIATIONS.md, 2026-12-18 (critique 7, #CS3): with the 65% floor edited and `v2` moved to match, the check of
+    the files against `v2` passes. So the final run's record names the commit `v2` pointed to at the first start, and
+    the scores refuse if `v2` points anywhere else, or if the record is not as committed or gives no commit. `v2`
+    will be annotated, like `prereg` and `v1`, and then the tag itself is not the commit: each step runs with a plain
+    and with an annotated `v2`."""
+    import yaml
+
+    record = m.REPO_ROOT / "configs" / "final.resolved.yaml"
+    started = _git_in_repo("rev-parse", "v2^{commit}")
+    _git_in_repo(*tag, "-f", "v2", started)  # `v2` where it was, as a plain or an annotated tag
+    assert (_git_in_repo("rev-parse", "refs/tags/v2") != started) == ("-a" in tag)
+    assert yaml.safe_load(record.read_text())["v2_commit"] == started
+    assert m.final(now=scored_repo.now)["decision"] == "GO"  # `v2` points to the commit the record names
+    _git_in_repo(*tag, "-f", "v2")  # moved to the record's commit: every file checked against `v2` is the same
+    moved = _git_in_repo("rev-parse", "v2^{commit}")
+    assert moved != started and not _git_in_repo("diff", "--name-only", started, moved, "--", *m.FROZEN_AT_V2)
+    with pytest.raises(SystemExit) as refused:
+        m.final(now=scored_repo.now)
+    assert str(refused.value) == (
+        f"Refusing to score: `v2` points to {moved[:7]}, but it pointed to {started[:7]} when the final run first "
+        "started (configs/final.resolved.yaml, v2_commit). The scores are refused if `v2` moved (DEVIATIONS.md, "
+        "2026-12-18).")
+    _git_in_repo(*tag, "-f", "v2", started)
+    assert m.final(now=scored_repo.now)["decision"] == "GO"
+    record.write_text(record.read_text().replace(started, moved))  # edited by hand to match a moved `v2`
+    not_committed = r"^Refusing to score: configs/final\.resolved\.yaml, the final run's record, is not as committed\.$"
+    with pytest.raises(SystemExit, match=not_committed):
+        m.final(now=scored_repo.now)
+    record.write_text("run_id: final\nstage: final\n")
+    _git_in_repo("commit", "-qam", "a record without the commit")
+    with pytest.raises(SystemExit, match="but it pointed to a commit the record does not give when the final run"):
+        m.final(now=scored_repo.now)
+    _git_in_repo("rm", "-q", "configs/final.resolved.yaml")
+    _git_in_repo("commit", "-qm", "no record")
+    with pytest.raises(SystemExit, match=not_committed):
+        m.final(now=scored_repo.now)
 
 
 def test_the_score_refuses_a_final_run_that_is_not_done(scored_repo, monkeypatch):
@@ -1357,10 +1653,13 @@ def test_the_score_refuses_a_frozen_file_changed_since_v2(scored_repo):
 
 
 def _retag_v2(*args_list):
-    import subprocess
-
+    """Moves `v2` after the given git steps, as if it was tagged there before the final run first started: the run's
+    record names the new `v2`, as gate.runner writes it (DEVIATIONS.md, 2026-12-18)."""
     for args in (*args_list, ("tag", "-f", "v2")):
-        subprocess.run(["git", *args], cwd=m.REPO_ROOT, capture_output=True, check=True)
+        _git_in_repo(*args)
+    v2 = _git_in_repo("rev-parse", "v2^{commit}")
+    (m.REPO_ROOT / "configs" / "final.resolved.yaml").write_text(f"run_id: final\nstage: final\nv2_commit: {v2}\n")
+    _git_in_repo("commit", "-qm", "the final run starts at this v2", "--", "configs/final.resolved.yaml")
 
 
 def test_the_score_refuses_practice_labels_changed_after_kappa(scored_repo):

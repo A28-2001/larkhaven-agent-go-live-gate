@@ -130,6 +130,9 @@ def test_a_sealed_baseline_and_final_run_from_start_to_finish(tmp_path, monkeypa
     out = capsys.readouterr().out
     assert "80/80 conversations" in out and "No score is shown" in out
     assert not (repo / "data" / "runs" / "final" / "score.json").exists()
+    # Its record holds the commit `v2` points to at the first start (DEVIATIONS.md, 2026-12-18).
+    record = __import__("yaml").safe_load((repo / "configs" / "final.resolved.yaml").read_text())
+    assert record["v2_commit"] == git("rev-parse", "v2^{commit}")
 
     # 5. A finished final run is never run again, even after later analysis commits.
     (repo / "memo").mkdir()

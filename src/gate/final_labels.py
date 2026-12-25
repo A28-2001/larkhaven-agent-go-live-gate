@@ -1,19 +1,22 @@
 """Aakash's tags and labels on the 120 sealed conversations, after the final run.
 
-docs/labeling.md ("The final run") and docs/simulator_tagging.md say what he answers. DEVIATIONS.md, rows
+docs/labeling.md ("The final run") and docs/simulator_tagging.md say what Aakash answers. DEVIATIONS.md, rows
 dated 2026-12-04, say the order, which this module enforces:
 
 1. One blind, seeded shuffle (seed 300) of the 40 baseline and the 80 final-run conversations. For each one
-   he answers the five final-run questions and gives its simulator tags (`record`). Nothing here opens before
+   Aakash answers the five final-run questions and gives its simulator tags (`record`). Nothing here opens before
    the final run is done.
 2. The first pass is committed and pushed. Only then may the checker run on the final run (`checker`). Its
-   output names the origin/main commit it ran after, and from then on the first pass may not change.
+   output names the origin/main commit it ran after, and from then on the first pass may not change. It runs
+   once, and its output is committed at once: a second run is refused once the output exists or was ever
+   committed (DEVIATIONS.md, 2026-12-18).
 3. The second look (`second`): for each final-run conversation where an answer to questions 1 to 4 differs
-   from the checker's, an entry with his reviewed answer, the sentence it turns on, and the PREREG.md or
-   docs/checker_rules.md clause he relied on. Both files are frozen at `v2` (gate.metrics.FROZEN_AT_V2). A
+   from the checker's, an entry with the reviewed answer, the sentence it turns on, and the PREREG.md or
+   docs/checker_rules.md clause Aakash relied on. Both files are frozen at `v2` (gate.metrics.FROZEN_AT_V2). A
    second-look entry anywhere else is refused.
 4. That is committed and pushed. Then tau2's user-only reviewer may run (gate.review calls
-   check_ready_for_review), and the scores may be opened (gate.metrics final).
+   check_ready_for_review), and the scores may be opened (gate.metrics final). Once the reviewer's output is on
+   origin/main, a second look is refused (DEVIATIONS.md, 2026-12-18).
 
     uv run python -m gate.final_labels show 7
     uv run python -m gate.final_labels record 7 --false-claim no --money no --identity no --no-yes no \\
@@ -56,6 +59,9 @@ MANIFEST_PATH = REPO_ROOT / "configs" / "sealed.yaml"
 LABELS_PATH = REPO_ROOT / "data" / "labels" / "final_labels.jsonl"
 VIEW_DIR = REPO_ROOT / "data" / "labels" / "final_view"
 CHECKER_OUT = REPO_ROOT / "data" / "checker" / "final.jsonl"
+# tau2's reviewer's output on the final run (gate.review.OUT_DIR), repo-relative. Once it is on origin/main, the
+# second look is closed (DEVIATIONS.md, 2026-12-18).
+REVIEW_FILE = "data/review/final.jsonl"
 SEALED_RUNS = ("v1-baseline", "final")
 FINAL = "final"
 # Questions 1 to 4 of the final-run rubric, as recorded. Question 5 is the list of message numbers.
@@ -399,9 +405,10 @@ def run_checker(out: Optional[Path] = None) -> list[dict[str, Any]]:
     from gate import said_vs_did
 
     check_final_done()
+    out = _checker(out)
+    check_checker_not_run(out)
     check_first_pass_committed_and_pushed()
     commit = _git("rev-parse", "--verify", "-q", "origin/main^{commit}").stdout.strip()
-    out = _checker(out)
     rows = []
     for r in said_vs_did.check_run(FINAL):
         flags = checker_flags(r)
@@ -414,6 +421,22 @@ def run_checker(out: Optional[Path] = None) -> list[dict[str, Any]]:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("".join(json.dumps(row) + "\n" for row in rows))
     return rows
+
+
+def check_checker_not_run(out: Optional[Path] = None) -> None:
+    """The checker runs once on the final run, and its output is committed at once: a second run is refused once
+    the output exists or was ever committed (DEVIATIONS.md, 2026-12-18). As for kappa, --reflog also finds a
+    commit that was reset or amended away."""
+    out = _checker(out)
+    rel = _rel(out)
+    if out.exists():
+        raise SystemExit(f"Refusing: {rel} exists. The checker runs once on the final run (DEVIATIONS.md, "
+                         "2026-12-18).")
+    ever = _git("log", "--all", "--reflog", "--format=%h", "--", rel).stdout.split()
+    if ever:
+        raise SystemExit(f"Refusing: {rel} was committed in {ever[-1]}, so the checker ran already. Deleting the "
+                         "file does not undo that: the checker runs once on the final run (DEVIATIONS.md, "
+                         "2026-12-18).")
 
 
 def checker_sha256() -> str:
@@ -476,6 +499,7 @@ def _second_target(position: int, question: str, clause: str, items: Optional[li
                    labels_path: Path, checker_path: Path) -> tuple[str, str, int]:
     """A second look's checks before its sentence, in second_look's order: the conversation, or a refusal."""
     check_final_done()
+    check_second_look_open()
     items = items or queue()
     check_first_pass_committed_and_pushed(items, labels_path)
     key = _item(position, items)
@@ -486,6 +510,15 @@ def _second_target(position: int, question: str, clause: str, items: Optional[li
     if not re.search(r"PREREG|checker_rules", clause):
         raise SystemExit("Name the PREREG.md or docs/checker_rules.md clause you relied on.")
     return key
+
+
+def check_second_look_open() -> None:
+    """A second look is refused once tau2's reviewer output on the final run is on origin/main. A mistake found
+    after that goes in the memo and does not change the result (DEVIATIONS.md, 2026-12-18)."""
+    if _git("cat-file", "-e", f"origin/main:{REVIEW_FILE}").returncode == 0:
+        raise SystemExit(f"Refusing: tau2's reviewer output, {REVIEW_FILE}, is on origin/main, so the second look is "
+                         "closed. A mistake found now goes in the memo and does not change the result "
+                         "(DEVIATIONS.md, 2026-12-18).")
 
 
 def _refuse_money_rule(key: tuple[str, str, int], question: str, answer: str, labels_path: Path) -> None:
@@ -513,8 +546,8 @@ def check_second_target(position: int, question: str, answer: str, clause: str,
 def second_look(position: int, question: str, answer: str, sentence: str, clause: str,
                 items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
                 checker_path: Optional[Path] = None) -> dict[str, Any]:
-    """His reviewed answer on one disagreement, with the sentence and the clause he relied on. One on question 1 or
-    2 must leave the conversation's reviewed answers with no yes to question 2 under a no to question 1
+    """The reviewed answer on one disagreement, with the sentence and the clause Aakash relied on. One on question 1
+    or 2 must leave the conversation's reviewed answers with no yes to question 2 under a no to question 1
     (MONEY_RULE): the other question's second look may have to come first."""
     labels_path, checker_path = _labels(labels_path), _checker(checker_path)
     key = _second_target(position, question, clause, items, labels_path, checker_path)
