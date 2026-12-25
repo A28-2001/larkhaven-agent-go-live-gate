@@ -994,8 +994,9 @@ LOCK_ROW = (
 
 
 def test_the_scores_lock_row_is_one_the_v1_to_v2_check_takes(tmp_path, monkeypatch):
-    """The row for locking the scores (critique 7, B1), as written: dated, approved by Aakash with a date, and right
-    after the template row, as the table's last row. Of the files it names, only `src/gate/runner.py` is a run file.
+    """The row for locking the scores (critique 7, B1), as written: dated, approved by Aakash with a date, right
+    after the template row, and right before the tag-order row (2026-12-24), the table's last row now. Of the files it
+    names, only `src/gate/runner.py` is a run file.
     That change goes in the same commit as the row (the 2026-12-15 row, CS1), so `git log v1..v2` ties it to the row,
     and with the row the v1 to v2 check takes it. Without the row it is refused."""
     text = (runner.REPO_ROOT / "DEVIATIONS.md").read_text()
@@ -1004,7 +1005,7 @@ def test_the_scores_lock_row_is_one_the_v1_to_v2_check_takes(tmp_path, monkeypat
     assert LOCK_ROW.endswith('Decided by Aakash on Dec 18 ("Yes, lock the scores like kappa"). | Aakash, 2026-12-24 |')
     lines = text.splitlines()
     at = lines.index(LOCK_ROW)
-    assert lines[at - 1] == TEMPLATE_ROW and lines[at + 1:at + 3] == ["", "## Flagged tau2 issues (not changed)"]
+    assert lines[at - 1] == TEMPLATE_ROW and lines[at + 1] == TAG_ORDER_ROW
     what = LOCK_ROW.split(" | ")[1]
     assert all(f"`{p}`" in what for p in ("docs/labeling.md", "src/gate/final_labels.py", "src/gate/metrics.py",
                                             "src/gate/runner.py"))
@@ -1027,6 +1028,60 @@ def test_the_scores_lock_row_is_one_the_v1_to_v2_check_takes(tmp_path, monkeypat
     assert runner.new_approved_deviations() == [LOCK_ROW]
     assert git("log", "--format=%s", "v1..v2", "--", "src/gate/runner.py") == git(
         "log", "--format=%s", "v1..v2", "--", "DEVIATIONS.md") == "lock the scores: the runner change with its row"
+    with pytest.raises(SystemExit, match="no finished sealed baseline"):  # past the v1 to v2 check
+        runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
+
+
+# The row for the order test (DEVIATIONS.md, 2026-12-24), byte for byte as Aakash approved its words on Dec 24.
+TAG_ORDER_ROW = (
+    "| 2026-12-24 | How an agent mistake affects a simulator tag (PREREG.md sections 4 and 8; DEVIATIONS.md, "
+    "2026-12-13 and 2026-12-14; `docs/simulator_tagging.md`, `src/gate/final_labels.py`, `src/gate/metrics.py`, "
+    "`src/gate/sim_audit.py`) | On a failed conversation, a sign is not a tag if an agent mistake comes before it "
+    "(2026-12-13). Aakash tags without seeing which conversations failed, and a tag does not say whether the "
+    "agent made a mistake, so nothing can apply that rule. A failed conversation with a sign before the agent's "
+    "mistake can leave the score. An early quit after an agent mistake is not a tag, so a success like that stays "
+    "in the score. | Every sign is tagged, whatever the agent did. On every conversation with a tag, Aakash also "
+    "notes the number of the agent message or tool call with the agent's first mistake, or \"none\". The code "
+    "applies the outcome later. On a failed conversation, only a sign before the agent's first mistake counts, "
+    "and any agent mistake keeps the failure in the score, wherever it comes. A sign that counts still counts "
+    "toward the 10% cap. On a successful conversation, the tags count as before, whatever the agent did, so a "
+    "success where the customer gives up early after an agent mistake now counts as tagged and leaves the score. "
+    "The simulator audit does not use the outcome, so it counts every conversation the way a failed one is "
+    "counted. | The 2026-12-13 rule needs the outcome, which the tagger cannot see, and either way of applying it "
+    "blind could lean toward GO. In a made-up run, one success where the customer quit early after an agent "
+    "mistake decided the result: tagged, it was NO-GO (61 of 79), and not tagged, GO (62 of 80). In another, two "
+    "failures with an early sign and a later agent mistake left the score, which lifted pass^2 from 0.5750 "
+    "(NO-GO) to 0.6053 (GO). The new rule leans toward NO-GO, with one exception: a success that leaves the score "
+    "can lift pass^2 if its task's other trial failed, as any removed success already could. Found in the "
+    "end-of-phase review (Dec 18, critique 7: RS1, CL2, M2, M3). Decided by Aakash on Dec 24 (\"note the agent's "
+    "first mistake on each tagged chat\"). | Aakash, 2026-12-24 |")
+
+
+def test_the_tag_order_row_is_the_last_row_and_names_no_run_file(tmp_path, monkeypatch):
+    """The row for the agent's first mistake (critique 7, B2), as written: dated, approved by Aakash with a date, and
+    right after the scores-lock row, as the table's last row. It names four files, and none is a run file, so the v1
+    to v2 check takes no change it did not take before: with the row added between `v1` and `v2`, it reads the row
+    as a new approved row and goes on."""
+    text = (runner.REPO_ROOT / "DEVIATIONS.md").read_text()
+    rows = runner.deviation_rows(text)
+    assert rows.count(TAG_ORDER_ROW) == 1 and rows[-1] == TAG_ORDER_ROW and runner.APPROVED_ROW.match(TAG_ORDER_ROW)
+    assert TAG_ORDER_ROW.startswith("| 2026-12-24 | How an agent mistake affects a simulator tag (")
+    assert TAG_ORDER_ROW.endswith('Decided by Aakash on Dec 24 ("note the agent\'s first mistake on each tagged '
+                                  'chat"). | Aakash, 2026-12-24 |')
+    lines = text.splitlines()
+    at = lines.index(TAG_ORDER_ROW)
+    assert lines[at - 1] == LOCK_ROW and lines[at + 1:at + 3] == ["", "## Flagged tau2 issues (not changed)"]
+    what = TAG_ORDER_ROW.split(" | ")[1]
+    named = ("docs/simulator_tagging.md", "src/gate/final_labels.py", "src/gate/metrics.py", "src/gate/sim_audit.py")
+    assert [p for p in named if f"`{p}`" in what] == list(named)
+    assert not {p for p in runner.RUN_FILES if f"`{p}`" in TAG_ORDER_ROW}
+    git = _repo(tmp_path, monkeypatch)
+    repo, spec, none = runner.REPO_ROOT, _final_spec(), tmp_path / "none.csv"
+    git("tag", "v1")
+    _v2_files(git, repo)
+    _commit(git, repo, "DEVIATIONS.md", deviations(LOCK_ROW, TAG_ORDER_ROW))
+    git("tag", "v2")
+    assert runner.new_approved_deviations() == [LOCK_ROW, TAG_ORDER_ROW]
     with pytest.raises(SystemExit, match="no finished sealed baseline"):  # past the v1 to v2 check
         runner.check_sealed_stage(spec, ledger_path=none, manifest=_manifest())
 

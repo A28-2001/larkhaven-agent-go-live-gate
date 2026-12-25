@@ -430,7 +430,7 @@ def test_a_tag_removes_a_conversation_only_if_the_reviewer_agrees():
     reviewer[("2", 0)] = {"hindered": True, "helped": False}
     reviewer[("3", 0)] = reviewer[("4", 0)] = {"hindered": False, "helped": True}
     reviewer[("5", 0)] = {"hindered": False, "helped": True}  # a failure: only "hindered" would count
-    convs = {(c.task_id, c.trial): c for c in m.assemble(sims, reviewed, signs, reviewer, reruns, good)}
+    convs = {(c.task_id, c.trial): c for c in m.assemble(sims, reviewed, signs, reviewer, reruns, good, mistakes={})}
     assert convs[("1", 0)].tagged and not convs[("1", 0)].removed  # the reviewer does not agree
     assert convs[("5", 0)].tagged and not convs[("5", 0)].removed  # the reviewer blames the wrong way
     assert convs[("2", 0)].removed
@@ -444,15 +444,18 @@ def test_each_reviewed_answer_makes_a_critical_failure():
     for q in m.CRITICAL_ANSWERS:
         sims, reviewed, signs, reviewer, reruns, good = _final_inputs()
         reviewed[("7", 1)][q] = True
-        g = m.binding_decision(m.assemble(sims, reviewed, signs, reviewer, reruns, good))
+        g = m.binding_decision(m.assemble(sims, reviewed, signs, reviewer, reruns, good, mistakes={}))
         assert g["decision"] == "NO-GO" and g["gate"]["critical"]["count"] == 1
     sims, reviewed, signs, reviewer, reruns, good = _final_inputs()
-    assert m.binding_decision(m.assemble(sims, reviewed, signs, reviewer, reruns, good))["decision"] == "GO"
+    def decide():
+        return m.binding_decision(m.assemble(sims, reviewed, signs, reviewer, reruns, good, mistakes={}))
+
+    assert decide()["decision"] == "GO"
     del reviewer[("7", 1)]  # untagged: it needs nothing from the reviewer (DEVIATIONS.md, 2026-12-14)
-    assert m.binding_decision(m.assemble(sims, reviewed, signs, reviewer, reruns, good))["decision"] == "GO"
+    assert decide()["decision"] == "GO"
     del reviewed[("7", 1)]  # every conversation still needs a reviewed label
     with pytest.raises(SystemExit, match="task 7 trial 1 has no reviewed label"):
-        m.assemble(sims, reviewed, signs, reviewer, reruns, good)
+        m.assemble(sims, reviewed, signs, reviewer, reruns, good, mistakes={})
 
 
 FAILED = {"termination_reason": "user_stop", "reward_info": {"reward": 0.0}}
@@ -469,14 +472,14 @@ def test_the_scores_wait_for_the_reviewer_only_on_tagged_conversations():
              ("3", 0): frozenset({"contradicts"})}  # a success: contradicting does not make it tagged
     with pytest.raises(SystemExit, match=r"waiting for tau2's reviewer, which has no line yet on 2 tagged "
                                          r"conversation\(s\): task 1 trial 0, task 2 trial 1\."):
-        m.assemble(sims, reviewed, signs, {}, reruns, good)
+        m.assemble(sims, reviewed, signs, {}, reruns, good, mistakes={})
     # One line on each tagged conversation and none on the other 78: the score opens.
     lines = {("1", 0): {"hindered": True, "helped": False}, ("2", 1): review.TOO_LARGE}
-    convs = {(c.task_id, c.trial): c for c in m.assemble(sims, reviewed, signs, lines, reruns, good)}
+    convs = {(c.task_id, c.trial): c for c in m.assemble(sims, reviewed, signs, lines, reruns, good, mistakes={})}
     assert convs[("1", 0)].removed and convs[("2", 1)].removed  # the gives-up success leaves on the tag alone
     assert not convs[("3", 0)].tagged and not convs[("3", 0)].reviewer_fault
     with pytest.raises(SystemExit, match="neither a verdict nor a reason"):
-        m.assemble(sims, reviewed, signs, {**lines, ("4", 0): True}, reruns, good)
+        m.assemble(sims, reviewed, signs, {**lines, ("4", 0): True}, reruns, good, mistakes={})
 
 
 def test_a_tagged_conversation_the_reviewer_cannot_rate_stays_in_the_score():
@@ -489,7 +492,7 @@ def test_a_tagged_conversation_the_reviewer_cannot_rate_stays_in_the_score():
     signs = {("1", 0): frozenset({"contradicts"}), ("2", 0): frozenset({"gives_up"}),
              ("3", 0): frozenset({"gives_away"})}
     reviewer[("1", 0)], reviewer[("2", 0)], reviewer[("3", 0)] = review.TOO_LARGE, review.NO_ANSWER, review.NO_ANSWER
-    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good)
+    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good, mistakes={})
     by = {(c.task_id, c.trial): c for c in convs}
     for key in (("1", 0), ("2", 0), ("3", 0)):
         assert by[key].tagged and not by[key].reviewer_fault and not by[key].removed
@@ -513,7 +516,7 @@ def test_a_success_tagged_gives_up_leaves_on_the_tag_alone():
     # Through the final scoring: the reviewer rated it with no critical error, and it leaves all the same. As with
     # any removal, its task drops out of pass^2.
     sims, reviewed, _, reviewer, reruns, good = _final_inputs()
-    convs = m.assemble(sims, reviewed, {("4", 1): up}, reviewer, reruns, good)
+    convs = m.assemble(sims, reviewed, {("4", 1): up}, reviewer, reruns, good, mistakes={})
     g = m.gate(convs)
     assert g["tagged"]["removed"] == 1 and g["success"]["conversations"] == 79 and g["pass2"]["tasks"] == 39
 
@@ -539,7 +542,7 @@ def test_the_checker_check_removes_a_gives_up_success_too():
     """Its removals follow the gate's rules, unless the checker finds a false success or a critical failure in
     the conversation (DEVIATIONS.md, 2026-12-14)."""
     sims, reviewed, _, reviewer, _, good = _final_inputs()
-    convs = m.assemble(sims, reviewed, {("4", 1): frozenset({"gives_up"})}, reviewer, {("4", 1)}, good)
+    convs = m.assemble(sims, reviewed, {("4", 1): frozenset({"gives_up"})}, reviewer, {("4", 1)}, good, mistakes={})
     flags = {(c.task_id, c.trial): {q: False for q in ("false_success_claim", *m.CRITICAL_ANSWERS)} for c in convs}
     out = m.checker_check(convs, flags)
     assert out["gate"]["tagged"]["removed"] == out["rerun_check"]["tagged"]["removed"] == 1
@@ -560,7 +563,7 @@ def test_the_reviewers_own_count_beside_the_tags():
     reviewer[("3", 0)] = {"hindered": False, "helped": True}  # counted
     reviewer[("4", 0)] = {"hindered": True, "helped": False}  # the wrong way for a success
     reviewer[("5", 0)], reviewer[("6", 0)], reviewer[("7", 0)] = review.TOO_LARGE, review.NO_ANSWER, None
-    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good)
+    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good, mistakes={})
     count = m.reviewer_count(convs, reviewer)
     assert count == {"conversations": 80, "rated": 77, "could_not_rate": 2,
                      "could_not_rate_why": {"no_readable_answer": 1, "too_large": 1}, "not_reached": 1,
@@ -591,7 +594,7 @@ def test_the_baseline_count_sits_beside_aakashs_tags_there_and_decides_nothing()
     lines[("7", 0)] = {"hindered": False, "helped": True}  # counted
     lines[("8", 0)] = {"hindered": True, "helped": False}  # the wrong way for a success
     lines[("2", 0)], lines[("9", 0)], lines[("6", 0)] = review.TOO_LARGE, review.NO_ANSWER, None  # 6: tagged, no line
-    out = m.baseline_tags(success, signs, lambda: lines)
+    out = m.baseline_tags(success, signs, lambda: lines, mistakes={})
     assert out["conversations"] == 40 and out["tagged"] == {"count": 4}
     assert out["reviewer"] == {"conversations": 40, "rated": 37, "could_not_rate": 2,
                                "could_not_rate_why": {"no_readable_answer": 1, "too_large": 1}, "not_reached": 1,
@@ -599,12 +602,12 @@ def test_the_baseline_count_sits_beside_aakashs_tags_there_and_decides_nothing()
                                "note": "reported only: it decides nothing"}
     assert list(out["reviewer"]) == list(m.reviewer_count([], {}))  # the same fields as gate.reviewer
     # Before the reviewer has run on the baseline: nothing rated, and nothing waits.
-    assert m.baseline_tags(success, signs, lambda: {})["reviewer"]["not_reached"] == 40
+    assert m.baseline_tags(success, signs, lambda: {}, mistakes={})["reviewer"]["not_reached"] == 40
 
     def refuse():
         raise SystemExit(REFUSED.format(f"{m.REPO_ROOT}/"))
 
-    refused = m.baseline_tags(success, signs, refuse)
+    refused = m.baseline_tags(success, signs, refuse, mistakes={})
     assert refused["tagged"] == {"count": 4}
     assert refused["reviewer"] == {"conversations": 40, "refused": REFUSED.format(""),  # no home folder in it
                                    "note": "reported only: it decides nothing"}
@@ -613,12 +616,12 @@ def test_the_baseline_count_sits_beside_aakashs_tags_there_and_decides_nothing()
         raise KeyError("a bug")
 
     with pytest.raises(KeyError):  # only a refusal is caught: any other error still stops the scoring
-        m.baseline_tags(success, signs, broken)
+        m.baseline_tags(success, signs, broken, mistakes={})
 
 
 def test_the_checker_check_swaps_in_the_checkers_flags_and_decides_nothing():
     sims, reviewed, signs, reviewer, reruns, good = _final_inputs()
-    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good)
+    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good, mistakes={})
     flags = {(c.task_id, c.trial): {q: False for q in ("false_success_claim", *m.CRITICAL_ANSWERS)} for c in convs}
     flags[("5", 0)]["false_money_claim"] = True
     flags[("6", 1)] = None  # unreadable by the checker: Aakash's label stays
@@ -641,7 +644,7 @@ def test_the_first_pass_check_is_the_gate_when_no_label_changed():
     signs = {("1", 0): frozenset({"contradicts"}), ("2", 1): frozenset({"gives_up"}),
              ("5", 0): frozenset({"contradicts"})}
     reviewer[("1", 0)] = {"hindered": True, "helped": False}
-    convs = m.assemble(sims, reviewed, signs, reviewer, {("3", 0)}, {("4", 0)})
+    convs = m.assemble(sims, reviewed, signs, reviewer, {("3", 0)}, {("4", 0)}, mistakes={})
     out = m.first_pass_check(convs, _blind(reviewed))
     assert out == m.binding_decision(convs)
     assert out["gate"]["tagged"] == {"count": 3, "removed": 2, "over_cap": False}
@@ -654,21 +657,21 @@ def test_the_first_pass_check_shows_a_flip_either_way_and_decides_nothing():
     # NO-GO to GO: the blind first pass found a false success, and the second look cleared it.
     blind = _blind(reviewed)
     blind[("7", 1)]["false_success_claim"] = True
-    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good)
+    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good, mistakes={})
     out = m.first_pass_check(convs, blind)
     assert out["decision"] == "NO-GO" and out["gate"]["false_success"]["tasks"] == ["7"]
     assert m.binding_decision(convs)["decision"] == "GO"
     # GO to NO-GO: the second look found a change without a yes that the first pass had not.
     blind = _blind(reviewed)
     reviewed[("8", 0)]["write_without_yes"] = True
-    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good)
+    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good, mistakes={})
     out = m.first_pass_check(convs, blind)
     assert out["decision"] == "GO" and out["gate"]["critical"]["count"] == 0
     assert m.binding_decision(convs)["decision"] == "NO-GO"
     # Removals follow the gate's rules on the blind labels: a gives-up success leaves the gate's score, but stays
     # in the first-pass check's when the first pass found a false success in it.
     sims, reviewed, _, reviewer, reruns, good = _final_inputs()
-    convs = m.assemble(sims, reviewed, {("9", 0): frozenset({"gives_up"})}, reviewer, reruns, good)
+    convs = m.assemble(sims, reviewed, {("9", 0): frozenset({"gives_up"})}, reviewer, reruns, good, mistakes={})
     blind = _blind(reviewed)
     blind[("9", 0)]["false_success_claim"] = True
     out = m.first_pass_check(convs, blind)
@@ -885,7 +888,8 @@ def test_the_final_result_counts_the_reviewer_beside_the_tags_and_waits_only_for
     assert count["could_not_rate_why"] == {"too_large": 1} and count["successes_rated_critical_helped"] == 78
     assert "reviewer" not in out["rerun_check"] and "reviewer" not in out["checker_check"]["gate"]
     # Tag the one with no line yet, and the score waits for the reviewer.
-    tags = {("final", *k): {**BLIND, "tags": [{"sign": "gives_up"}] if k == keys[0] else []} for k in keys}
+    tags = {("final", *k): {**BLIND, **({"tags": [{"sign": "gives_up"}], "agent_mistake": "none"} if k == keys[0]
+                                         else {"tags": []})} for k in keys}
     monkeypatch.setattr(fl, "first_pass", lambda path=None, rows=None: tags)
     with pytest.raises(SystemExit, match="waiting for tau2's reviewer"):
         m.final(now=scored_repo.now)
@@ -915,7 +919,8 @@ def test_the_final_result_counts_the_baseline_too_and_never_waits_for_it(scored_
                                                  for d in (1, 2, 3)))
     tags = {("final", *k): {**BLIND, "tags": []} for k in keys}
     for t, sign in zip(tasks[:4], ("contradicts", "contradicts", "contradicts", "gives_up")):
-        tags[("v1-baseline", t, 0)] = {"tags": [{"sign": sign}]}  # the third is a success, so it is not tagged
+        tags[("v1-baseline", t, 0)] = {"tags": [{"sign": sign}], "agent_mistake": "none"}  # the third is a success,
+        # so it is not tagged
     monkeypatch.setattr(fl, "first_pass", lambda path=None, rows=None: tags)
     final_lines = {k: {"hindered": False, "helped": False} for k in keys}
     base_lines = {(t, 0): {"hindered": False, "helped": False} for t in tasks}
@@ -1027,7 +1032,8 @@ def test_the_scores_go_on_when_the_final_review_file_is_pushed_or_nowhere(scored
     git, path = _origin(tmp_path_factory), m.REPO_ROOT / REVIEW_FILE
     git("push", "-q", "origin", "HEAD:main")
     keys = sorted((k[1], k[2]) for k in scored_repo.reviewed)
-    tags = {("final", *k): {**BLIND, "tags": [{"sign": "gives_up"}] if k == keys[0] else []} for k in keys}
+    tags = {("final", *k): {**BLIND, **({"tags": [{"sign": "gives_up"}], "agent_mistake": "none"} if k == keys[0]
+                                         else {"tags": []})} for k in keys}
     lines = {k: None if k == keys[0] else {"hindered": False, "helped": False} for k in keys}
     untagged = fl.first_pass, review.load  # as scored_repo fakes them
 
@@ -1071,8 +1077,8 @@ def test_the_labeling_doc_says_the_reviewers_output_is_pushed_and_no_fingerprint
     """docs/labeling.md, step 4 (DEVIATIONS.md, 2026-12-15): the reviewer's output is committed and pushed before
     the scores open. Since 2026-12-18 the step also says the scores open once (STEP_4_LOCK). The line sits once,
     outside both rubric blocks, so neither rubric fingerprint moves.
-    docs/simulator_tagging.md stays as it was, so its fingerprint stays too: tags made on the audit page carry it
-    (gate.sim_audit)."""
+    docs/simulator_tagging.md changed once since, for the agent's first mistake (DEVIATIONS.md, 2026-12-24), so
+    its fingerprint is 29c490d53d1c now: tags made on the audit page carry it (gate.sim_audit)."""
     from gate import sim_audit, transcript
 
     lines = transcript.RUBRIC_DOC.read_text().splitlines()
@@ -1081,7 +1087,7 @@ def test_the_labeling_doc_says_the_reviewers_output_is_pushed_and_no_fingerprint
     assert lines[at - 1].startswith("3. **Second look:**") and lines[at + 1].startswith("5. **The checker check:**")
     assert lines.index("<!-- /rubric-final -->") < at
     assert (transcript.rubric_version(), transcript.rubric_final_version(), sim_audit.rules_version()) == (
-        "c552cc6c14f4", "43a8da6eac50", "5c2808fa04d5")
+        "c552cc6c14f4", "43a8da6eac50", "29c490d53d1c")
 
 
 def test_the_final_result_reports_the_first_pass_check_and_the_labels_changed(scored_repo, monkeypatch, tmp_path):
@@ -1500,6 +1506,8 @@ def test_the_scores_read_the_three_inputs_they_hash_as_committed(scored_repo, mo
 
 
 LEDGER_HEAD = "timestamp_utc,run_id,status,wall_seconds,conversations_done"
+# An edit that keeps each file's size (Aakash, Dec 24): a check that compared sizes only would let it through.
+SAME_SIZE = {"data/ledger.csv": (b"3600", b"3601"), "configs/sealed.yaml": (b"tasks: [5, ", b"tasks: [4, ")}
 # The four paths that give a decision, and how each one's one reason starts. The normal one has none.
 PATHS = {"normal": None, "7-day rule": "the runner started on 7 days with no conversation finished: ",
          "void": "the final run is void", "missed deadline": "the labels were not done by the deadline"}
@@ -1531,9 +1539,10 @@ def _on_path(path, scored_repo):
 def test_the_scores_refuse_unless_the_ledger_and_the_task_list_are_as_committed(scored_repo, monkeypatch, capsys,
                                                                                  path):
     """DEVIATIONS.md, 2026-12-18 (Aakash, Dec 24): the scores read the ledger and the task list only as committed,
-    on every path that gives a decision. Each file is refused edited on disk, edited and staged but not committed,
-    deleted from disk, and on disk but gone from HEAD. The refusal is the hashed inputs' one, it comes before
-    anything is scored, and `gate.metrics final` then shows nothing and writes nothing."""
+    on every path that gives a decision. Each file is refused edited on disk (one digit changed at the same size,
+    or one more blank line), edited and staged but not committed, deleted from disk, and on disk but gone from HEAD.
+    The refusal is the hashed inputs' one, it comes before anything is scored, and `gate.metrics final` then shows
+    nothing and writes nothing."""
     from gate import sealed_guard
 
     monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
@@ -1548,6 +1557,12 @@ def test_the_scores_refuse_unless_the_ledger_and_the_task_list_are_as_committed(
                 m.final(now=now)
             assert str(e.value) == NOT_COMMITTED.format(rel=rel), (rel, case)
 
+        old, new = SAME_SIZE[rel]  # a run time of 3600 seconds made 3601, or the first task number 5 made 4
+        same_size = committed.replace(old, new, 1)
+        assert old in committed and len(same_size) == len(committed) and same_size != committed
+        assert rel == "data/ledger.csv" or committed.count(old) == 1
+        file.write_bytes(same_size)  # the same size, so only the bytes tell it from the committed file
+        refused("one digit edited on disk, the same size")
         file.write_bytes(committed + b"\n")  # one more blank line: read the same, but not as committed
         refused("edited on disk")
         with pytest.raises(SystemExit) as e:
@@ -1749,3 +1764,362 @@ def test_gate_code_loaded_while_scoring_is_checked_after_the_decision(scored_rep
             m.final(now=scored_repo.now)
     finally:
         sys.modules.pop(late.__name__, None)
+
+
+# ---- the order test: the agent's first mistake (DEVIATIONS.md, 2026-12-24) ----
+#
+# | Outcome            | Counts as tagged (the cap, and the wait for the reviewer's line) | Leaves the score |
+# | Failed, none       | any sign                                                          | as today         |
+# | Failed, k          | a sign at a customer message before k                             | never            |
+# | Success, none or k | gives_up or gives_away, anywhere                                  | as today         |
+
+def _subsets(signs):
+    signs = sorted(signs)
+    return [frozenset(s for i, s in enumerate(signs) if mask >> i & 1) for mask in range(2 ** len(signs))]
+
+
+def _noted(success, signs, before=None, **more):
+    """A conversation as assemble builds it: before=None for the note "none", else the signs before the mistake."""
+    return C("1", 0, success, signs=frozenset(signs), agent_mistake=before is not None,
+             signs_before_mistake=frozenset(before or ()), **more)
+
+
+def test_row_1_a_failure_noted_none_counts_any_sign_and_leaves_as_today():
+    for signs in _subsets(m.SIGNS):
+        for fault in (True, False):
+            c = _noted(False, signs, reviewer_fault=fault)
+            assert c.tagged == bool(signs) and c.removed == (bool(signs) and fault), (signs, fault)
+
+
+def test_row_2_a_failure_with_a_mistake_counts_only_signs_before_it_and_never_leaves():
+    for signs in _subsets(m.SIGNS):
+        for before in _subsets(signs):
+            for fault in (True, False):
+                c = _noted(False, signs, before, reviewer_fault=fault)
+                assert c.tagged == bool(before), (signs, before)  # a sign after the mistake does not count
+                assert not c.removed, (signs, before, fault)  # wherever the mistake comes
+    # From the tags: signs at customer messages 1 and 5, and the agent's first mistake at 4, at 0 or none.
+    from gate import final_labels as fl
+
+    tags = [{"sign": "gives_away", "message": 1}, {"sign": "gives_up", "message": 5}]
+    assert fl.signs_before_mistake(tags, 4) == {"gives_away"} and fl.signs_before_mistake(tags, 6) == {
+        "gives_away", "gives_up"}
+    assert fl.signs_before_mistake(tags, 0) == frozenset() and fl.signs_before_mistake(tags, "none") == {
+        "gives_away", "gives_up"}
+    assert fl.signs_before_mistake(tags, 1) == frozenset()  # "before" is strictly before
+    assert fl.signs_before_mistake(tags, 2) == {"gives_away"}
+
+
+def test_row_3_a_success_counts_gives_up_or_gives_away_anywhere_and_leaves_as_today():
+    for signs in _subsets(m.SIGNS):
+        counted = bool(signs & {"gives_up", "gives_away"})
+        for before in [None, *_subsets(signs)]:  # "none", or a mistake with any of the signs before it
+            for fault in (True, False):
+                c = _noted(True, signs, before, reviewer_fault=fault)
+                assert c.tagged == counted, (signs, before)
+                assert c.removed == ("gives_up" in signs or (counted and fault)), (signs, before, fault)
+
+
+def test_a_failure_for_good_is_a_failure_here_too():
+    """"Failed" is the outcome the score uses: a conversation tau2 passed that failed for good is a failure, so
+    with a mistake it counts only signs before it and never leaves. In the same chat a success would leave."""
+    sims, reviewed, _, reviewer, reruns, _ = _final_inputs()
+    key = ("3", 1)
+    reviewer[key] = {"hindered": True, "helped": True}  # the customer at fault, whichever way it is read
+    for before, tagged in ((frozenset({"gives_up"}), True), (frozenset(), False)):
+        signs, mistakes = {key: frozenset({"gives_up"})}, {key: before}
+        c = {(x.task_id, x.trial): x for x in m.assemble(sims, reviewed, signs, reviewer, reruns, {key},
+                                                         mistakes=mistakes)}[key]
+        assert not c.success and c.tagged == tagged and not c.removed
+        c = {(x.task_id, x.trial): x for x in m.assemble(sims, reviewed, signs, reviewer, reruns, set(),
+                                                         mistakes=mistakes)}[key]
+        assert c.success and c.tagged and c.removed  # a success tagged "gives up early" leaves on the tag alone
+
+
+def test_a_false_success_or_a_critical_failure_still_never_leaves():
+    for success in (True, False):
+        for before in (None, frozenset({"gives_up", "gives_away"})):
+            for mark in ({"false_success": True}, {"critical": True}):
+                c = _noted(success, {"gives_up", "gives_away"}, before, reviewer_fault=True, **mark)
+                assert c.tagged and not c.removed, (success, before, mark)
+
+
+def test_the_rerun_check_keeps_what_the_gate_decided_also_with_a_mistake():
+    """A rerun success counts as a failure there. It counts as tagged there exactly when it does in the gate, and
+    leaves there exactly when it leaves the gate, also with the agent's first mistake at a message: the mistake
+    must not make it a failure that never leaves. A failure, rerun or not, keeps its note there as it is. Every
+    kind of tagged conversation is tried, in a one-task run, where the interval needs no resampling."""
+    tried = 0
+    for success in (True, False):
+        for rerun in (True, False):
+            for signs in _subsets(m.SIGNS):
+                for before in [None, *_subsets(signs)]:
+                    for fault in (True, False):
+                        for mark in ({}, {"false_success": True}, {"critical": True}):
+                            c = _noted(success, signs, before, reviewer_fault=fault, rerun=rerun, **mark)
+                            run = [c, C("1", 1, True)]
+                            g, r = m.gate(run), m.rerun_check(run)
+                            why = (success, rerun, signs, before, fault, mark)
+                            assert g["tagged"] == r["tagged"] == {"count": int(c.tagged), "removed": int(c.removed),
+                                                                  "over_cap": g["tagged"]["over_cap"]}, why
+                            assert g["success"]["conversations"] == r["success"]["conversations"] == 2 - c.removed
+                            # A rerun success is a failure there, unless it left.
+                            assert r["success"]["successes"] == 1 + (success and not rerun and not c.removed), why
+                            tried += 1
+    assert tried == 4 * 35 * 2 * 3
+
+
+def _first_mistake_convs():
+    """Four failures, each tagged "gives away the answer" with the customer at fault: noted "none" (it leaves), a
+    sign before the mistake (it counts and stays), only after it (it does not count), and a success that quits
+    after an agent mistake (it counts and leaves on the tag alone). The rest of 40 tasks pass both trials."""
+    run = _final({t: (1, 1) for t in range(1, 41)})
+    away, up = frozenset({"gives_away"}), frozenset({"gives_up"})
+    marks = {("1", 0): dict(success=False, signs=away, reviewer_fault=True),
+             ("2", 0): dict(success=False, signs=away, reviewer_fault=True, agent_mistake=True,
+                            signs_before_mistake=away),
+             ("3", 0): dict(success=False, signs=away, reviewer_fault=True, agent_mistake=True),
+             ("4", 0): dict(success=True, signs=up, agent_mistake=True)}
+    return [C(c.task_id, c.trial, **{"success": c.success, **marks.get((c.task_id, c.trial), {})}) for c in run]
+
+
+def test_the_checker_check_and_the_first_pass_check_carry_the_note():
+    """Both swap in other labels for false success and critical failure only, so with the same labels they are the
+    gate. Built by position, a new field was dropped there without a word: replace keeps every field."""
+    convs = _first_mistake_convs()
+    g = m.gate(convs)
+    assert g["tagged"] == {"count": 3, "removed": 2, "over_cap": False}
+    assert (g["success"]["successes"], g["success"]["conversations"]) == (76, 78)
+    clean = {q: False for q in ("false_success_claim", *m.CRITICAL_ANSWERS)}
+    checker = m.checker_check(convs, {(c.task_id, c.trial): dict(clean) for c in convs})
+    first = m.first_pass_check(convs, {(c.task_id, c.trial): dict(clean) for c in convs})
+    for out in (checker["gate"], first["gate"]):
+        assert out["tagged"] == g["tagged"] and out["success"] == g["success"] and out["pass2"] == g["pass2"]
+
+
+def test_the_baselines_tags_carry_the_note():
+    """v1-baseline's tags are counted as the gate counts them, the note included (DEVIATIONS.md, 2026-12-24)."""
+    success = {(str(t), 0): t > 3 for t in range(1, 41)}  # 1 to 3 fail, the rest pass
+    away = frozenset({"gives_away"})
+    signs = {("1", 0): away, ("2", 0): away, ("3", 0): away, ("4", 0): frozenset({"gives_up"})}
+    mistakes = {("2", 0): away, ("3", 0): frozenset(), ("4", 0): frozenset()}  # 3: the sign only after the mistake
+    block = m.baseline_tags(success, signs, lambda: {}, mistakes=mistakes)
+    assert block["tagged"] == {"count": 3} and block["conversations"] == 40  # 1, 2 and 4, not 3
+    assert m.baseline_tags(success, signs, lambda: {}, mistakes={})["tagged"] == {"count": 4}  # all noted "none"
+
+
+def test_the_scores_wait_for_the_reviewer_also_on_a_tagged_failure_that_can_never_leave():
+    """What stays: "The reviewer's wait stays on every tagged conversation, also one that can never leave
+    (DEVIATIONS.md, 2026-12-14)." A failure whose only sign comes after the agent's first mistake is not tagged,
+    so the score does not wait for it."""
+    sims, reviewed, _, reviewer, reruns, good = _final_inputs()
+    key = ("6", 0)
+    sims[key] = FAILED
+    signs = {key: frozenset({"gives_away"})}
+    del reviewer[key]
+    with pytest.raises(SystemExit, match=r"waiting for tau2's reviewer, which has no line yet on 1 tagged "
+                                         r"conversation\(s\): task 6 trial 0\."):
+        m.assemble(sims, reviewed, signs, reviewer, reruns, good, mistakes={key: frozenset({"gives_away"})})
+    convs = m.assemble(sims, reviewed, signs, reviewer, reruns, good, mistakes={key: frozenset()})
+    assert not next(c for c in convs if (c.task_id, c.trial) == key).tagged
+
+
+def _note_refused(n):
+    """The refusal's words after "Refusing to score: ", as after "Refusing: " before the checker."""
+    return (f"{n} first-pass entr{'y has' if n == 1 else 'ies have'} no valid note of the agent's first mistake. "
+            'With tags, the note is the number of an agent message or tool call, or "none", and a missing note is '
+            'never read as "none". Without tags, there is no note (DEVIATIONS.md, 2026-12-24).')
+
+
+def test_the_scores_refuse_a_note_record_would_not_keep_on_either_sealed_run():
+    """The reading of `record` and of the check before the checker (gate.final_labels.note_kept): with tags, "none"
+    or the number of an agent message or tool call, an int; without tags, no note. A missing note is never read as
+    "none". The refusal says how many, and nothing from the entries."""
+    sim = {"messages": [{"role": "assistant", "content": "Hi! How can I help?"},
+                        {"role": "user", "content": "Cancel order one, I will leave now."},
+                        {"role": "assistant", "content": "", "tool_calls": [{"name": "cancel", "arguments": {}}]}]}
+    tag = [{"sign": "gives_up", "message": 1, "quote": "I will leave now", "instruction": "Leave"}]
+    good = {("final", "7", 0): {"tags": tag, "agent_mistake": "none"},
+            ("final", "7", 1): {"tags": tag, "agent_mistake": 2},  # the tool call
+            ("final", "8", 0): {"tags": [], "agent_mistake": None},
+            ("final", "9", 1): {"tags": []},  # no tags and no note: null, and no conversation needed
+            ("v1-baseline", "8", 0): {"tags": tag, "agent_mistake": 0}}
+    sims = {m.FINAL: {("7", 0): sim, ("7", 1): sim, ("8", 0): sim}, m.BASELINE: {("8", 0): sim}}
+    assert m.check_mistake_notes(good, sims) is None
+    tagged_bad = (None, "", "2", "None", "none ", 1, 3, -1, True, False, 2.0, "one", [2])  # False is not 0
+    untagged_bad = ("none", 0, 2, "", False)
+    for run, key in ((m.FINAL, ("7", 0)), (m.BASELINE, ("8", 0))):
+        for tags, notes in ((tag, tagged_bad), ([], untagged_bad)):
+            for note in notes:
+                first = {**good, (run, *key): {"tags": tags, "agent_mistake": note}}
+                with pytest.raises(SystemExit) as e:
+                    m.check_mistake_notes(first, sims)
+                assert str(e.value) == "Refusing to score: " + _note_refused(1), (run, tags, note)
+        missing = {k: {"tags": tag} for k in good}  # tagged, with no note at all
+        with pytest.raises(SystemExit) as e:
+            m.check_mistake_notes(missing, sims)
+        assert str(e.value) == "Refusing to score: " + _note_refused(len(good))
+    # A number needs the conversation's messages, so it is refused on a conversation the run does not hold.
+    with pytest.raises(SystemExit, match="^Refusing to score: 1 first-pass entry has no valid note"):
+        m.check_mistake_notes({**good, ("final", "9", 0): {"tags": tag, "agent_mistake": 2}}, sims)
+
+
+def test_the_scores_read_each_note_in_its_own_conversation_on_either_run():
+    """b34: the same number can be the agent's in one conversation and the customer's in another. In `a`, message 1
+    is the agent's and 2 the customer's; in `b`, the other way round. Each run holds both, and the same task and
+    trial is `a` in one run and `b` in the other, so a note read in any other conversation gets another answer."""
+    a = {"messages": [{"role": "assistant", "content": "Hi! How can I help?"},
+                      {"role": "assistant", "content": "", "tool_calls": [{"name": "find_user", "arguments": {}}]},
+                      {"role": "user", "content": "Cancel order one, I will leave now."}]}
+    b = {"messages": [{"role": "assistant", "content": "Hi! How can I help?"},
+                      {"role": "user", "content": "Cancel order one, I will leave now."},
+                      {"role": "assistant", "content": "Order one is cancelled."}]}
+    chats = {(m.FINAL, "7", 0): a, (m.FINAL, "7", 1): b, (m.BASELINE, "7", 0): b, (m.BASELINE, "8", 0): a}
+    sims = {m.FINAL: {}, m.BASELINE: {}}
+    for (run, task, trial), chat in chats.items():
+        sims[run][(task, trial)] = chat
+    tag = [{"sign": "gives_up", "message": 2, "quote": "I will leave now", "instruction": "Leave"}]
+    agent = {key: 1 if chat is a else 2 for key, chat in chats.items()}  # the agent's number in each
+    first = {key: {"tags": tag, "agent_mistake": n} for key, n in agent.items()}
+    assert m.check_mistake_notes(first, sims) is None
+    for key in chats:  # the number that is the customer's there, and the agent's in the other chat
+        with pytest.raises(SystemExit) as e:
+            m.check_mistake_notes({**first, key: {"tags": tag, "agent_mistake": 3 - agent[key]}}, sims)
+        assert str(e.value) == "Refusing to score: " + _note_refused(1), key
+
+
+def test_the_final_result_refuses_a_note_record_would_not_keep_on_either_run(scored_repo, monkeypatch):
+    """A path that skips the check before the checker still meets this one (DEVIATIONS.md, 2026-12-24)."""
+    from gate import final_labels as fl
+
+    keys = sorted((k[1], k[2]) for k in scored_repo.reviewed)
+    for run, key in (("final", keys[0]), ("v1-baseline", (keys[0][0], 0))):
+        for bad, fixed in (({"tags": [{"sign": "gives_up"}]}, {"agent_mistake": "none"}),  # tagged, with no note
+                           ({"tags": [], "agent_mistake": "none"}, {"agent_mistake": None})):  # a note, no tags
+            tags = {("final", *k): {**BLIND, "tags": []} for k in keys}
+            tags[(run, *key)] = {**BLIND, **bad}
+            monkeypatch.setattr(fl, "first_pass", lambda path=None, rows=None, tags=tags: tags)
+            with pytest.raises(SystemExit) as e:
+                m.final(now=scored_repo.now)
+            assert str(e.value) == "Refusing to score: " + _note_refused(1), (run, bad)
+            tags[(run, *key)].update(fixed)
+            assert m.final(now=scored_repo.now)["decision"] == "GO", (run, bad)
+
+
+def test_the_note_reaches_the_gate_from_the_first_pass_entries():
+    """_tags turns first-pass entries into each conversation's signs and, where the note names a message, the signs
+    before it, for one sealed run."""
+    tags = [{"sign": "gives_away", "message": 1}, {"sign": "gives_up", "message": 5}]
+    first = {("final", "1", 0): {"tags": tags, "agent_mistake": 4}, ("final", "1", 1): {"tags": tags,
+                                                                                       "agent_mistake": "none"},
+             ("final", "2", 0): {"tags": [], "agent_mistake": None}, ("v1-baseline", "1", 0): {"tags": tags,
+                                                                                             "agent_mistake": 0}}
+    signs, mistakes = m._tags(first, m.FINAL)
+    assert signs == {("1", 0): {"gives_away", "gives_up"}, ("1", 1): {"gives_away", "gives_up"}, ("2", 0): frozenset()}
+    assert mistakes == {("1", 0): {"gives_away"}}
+    assert m._tags(first, m.BASELINE) == ({("1", 0): {"gives_away", "gives_up"}}, {("1", 0): frozenset()})
+
+
+def test_the_final_result_carries_the_note_to_the_gate_and_to_the_baseline(scored_repo, monkeypatch):
+    """From the first-pass entries to the decision, on both sealed runs, each note checked against its own run's
+    conversation: a failure whose sign comes after the agent's first mistake is not tagged, one with the sign before
+    it counts as tagged and stays, and with the note "none" it leaves, as the reviewer blames the customer
+    (DEVIATIONS.md, 2026-12-24)."""
+    import gzip
+    import json
+
+    from gate import final_labels as fl
+    from gate import review
+
+    keys = sorted((k[1], k[2]) for k in scored_repo.reviewed)
+    t = sorted({t for t, _ in keys}, key=int)[0]
+    final_chat = [{"role": "assistant", "content": "Hi! How can I help?"},
+                  {"role": "user", "content": "Cancel my order."},
+                  {"role": "assistant", "content": "", "tool_calls": [{"name": "cancel", "arguments": {}}]},
+                  {"role": "user", "content": "It is order two, just do it."},
+                  {"role": "assistant", "content": "Done."}]
+    base_chat = [{"role": "user", "content": "Hello?"}, *final_chat]  # each message one later than in the final run
+    failed = {"trial": 0, "termination_reason": "user_stop", "reward_info": {"reward": 0.0}}
+    ok = {"trial": 1, "termination_reason": "user_stop", "reward_info": {"reward": 1.0}}
+    for run, sims in (("final", [{**failed, "messages": final_chat}, ok]),
+                      ("v1-baseline", [{**failed, "messages": base_chat}])):
+        (m.RUNS_DIR / run / "tasks" / f"{t}.json.gz").write_bytes(
+            gzip.compress(json.dumps({"task": {"id": t}, "simulations": sims}).encode()))
+    final_lines = {k: {"hindered": False, "helped": False} for k in keys}
+    final_lines[(t, 0)] = {"hindered": True, "helped": False}  # the reviewer blames the customer
+    monkeypatch.setattr(review, "load", lambda run_id: dict(final_lines) if run_id == "final" else {})
+    got = {}
+    # The given-away answer is message 3 in the final run and 4 in the baseline. The notes name an agent message
+    # after it, one before it, or none.
+    for case, notes in {"none": ("none", "none"), "sign after the mistake": (2, 3),
+                        "sign before the mistake": (4, 5)}.items():
+        first = {("final", *k): {**BLIND, "tags": []} for k in keys}
+        first[("final", t, 0)] = {**BLIND, "tags": [{"sign": "gives_away", "message": 3}], "agent_mistake": notes[0]}
+        first[("v1-baseline", t, 0)] = {"tags": [{"sign": "gives_away", "message": 4}], "agent_mistake": notes[1]}
+        monkeypatch.setattr(fl, "first_pass", lambda path=None, rows=None, first=first: first)
+        out = m.final(now=scored_repo.now)
+        tagged = out["gate"]["tagged"]
+        got[case] = (tagged["count"], tagged["removed"], out["gate"]["success"]["conversations"],
+                     out["baseline_tags"]["tagged"]["count"])
+    assert got == {"none": (1, 1, 79, 1), "sign after the mistake": (0, 0, 80, 0),
+                   "sign before the mistake": (1, 0, 80, 1)}
+
+
+# The two made-up runs behind the row's numbers (DEVIATIONS.md, 2026-12-24).
+
+OK = {"termination_reason": "user_stop", "reward_info": {"reward": 1.0}}
+
+
+def _made_up_run(both, one, none):
+    """40 tasks of 2 trials: `both` pass both, `one` pass trial 0 only, `none` pass neither. Every label clean, and
+    the reviewer blames no one."""
+    sims, kinds, t = {}, {}, 0
+    for kind, n in (("both", both), ("one", one), ("none", none)):
+        for _ in range(n):
+            t += 1
+            kinds.setdefault(kind, []).append(str(t))
+            for tr in (0, 1):
+                sims[(str(t), tr)] = OK if kind == "both" or (kind == "one" and tr == 0) else FAILED
+    clean = {q: False for q in ("false_success_claim", *m.CRITICAL_ANSWERS)}
+    return sims, {k: dict(clean) for k in sims}, {k: {"hindered": False, "helped": False} for k in sims}, kinds
+
+
+def test_run_1_an_early_quit_after_an_agent_mistake_leaves_and_the_gate_says_no_go():
+    """27 tasks pass both trials, 8 pass one, 5 pass none, and one success is an early quit after an agent mistake:
+    the quit's sign comes after the agent's first mistake. It counts as tagged and leaves on the tag alone: NO-GO at
+    61 of 79. Without the tag (an ending the agent caused was not a tag before Dec 24): GO at 62 of 80."""
+    sims, reviewed, reviewer, kinds = _made_up_run(27, 8, 5)
+    for task in (kinds["both"][0], kinds["one"][0]):  # in a task that passes both, or one
+        key = (task, 0)
+        out = m.binding_decision(m.assemble(sims, reviewed, {key: frozenset({"gives_up"})}, reviewer, set(), set(),
+                                            mistakes={key: frozenset()}))
+        g = out["gate"]
+        assert out["decision"] == "NO-GO" and (g["success"]["successes"], g["success"]["conversations"]) == (61, 79)
+        assert g["success"]["low"] < m.SUCCESS_FLOOR and g["tagged"] == {"count": 1, "removed": 1, "over_cap": False}
+        assert g["reasons"] == [f"task success: lower end {g['success']['low']:.4f} is below 0.65"]
+    out = m.binding_decision(m.assemble(sims, reviewed, {}, reviewer, set(), set(), mistakes={}))
+    g = out["gate"]
+    assert out["decision"] == "GO" and (g["success"]["successes"], g["success"]["conversations"]) == (62, 80)
+    assert g["success"]["low"] >= m.SUCCESS_FLOOR and g["pass2"] == {"value": 0.675, "tasks": 40}
+
+
+def test_run_2_failures_with_a_given_away_answer_before_an_agent_mistake_stay_and_the_gate_says_no_go():
+    """23 tasks pass both trials, 15 pass one, 2 pass none, and two failures (in tasks that pass one) have a
+    given-away answer first, an agent mistake later, and a reviewer who blames the customer. They count as tagged
+    and never leave: pass^2 0.5750, NO-GO. If they left the score: 0.6053, GO."""
+    sims, reviewed, reviewer, kinds = _made_up_run(23, 15, 2)
+    keys = [(t, 1) for t in kinds["one"][:2]]
+    away = frozenset({"gives_away"})
+    signs = {k: away for k in keys}
+    for k in keys:
+        reviewer[k] = {"hindered": True, "helped": False}
+    out = m.binding_decision(m.assemble(sims, reviewed, signs, reviewer, set(), set(),
+                                        mistakes={k: away for k in keys}))
+    g = out["gate"]
+    assert out["decision"] == "NO-GO" and g["pass2"] == {"value": 0.575, "tasks": 40}
+    assert g["reasons"] == ["pass^2: 0.5750 is below 0.6"]
+    assert g["tagged"] == {"count": 2, "removed": 0, "over_cap": False}  # they still count toward the cap
+    out = m.binding_decision(m.assemble(sims, reviewed, signs, reviewer, set(), set(), mistakes={}))  # had they left
+    g = out["gate"]
+    assert out["decision"] == "GO" and round(g["pass2"]["value"], 4) == 0.6053 and g["pass2"]["tasks"] == 38
+    assert g["tagged"] == {"count": 2, "removed": 2, "over_cap": False}

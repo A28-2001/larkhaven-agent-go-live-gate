@@ -10,7 +10,7 @@ The code of the phone pages Aakash labels and tags on, with the scripts that fee
   - `import_answers.py`: checks pulled answers and records them with `gate.labels`.
 - `sim_audit/`: the simulator audit page (PREREG.md section 8).
   - `index.html`: the page. "No sign" and "Remove" ask before they drop what a tag holds, and a quote starts empty (critique 3, D9). Tagging waits until the saved tags load, as on the final page (critique 7, D5). This fixed version is not published yet.
-  - `export.py` and `import_tags.py`, as above, with `gate.sim_audit`. The export writes the first 20. If more than 2 of them are tagged, the other 10 v1 practice conversations (positions 21 to 30) are read too (DEVIATIONS.md, 2026-12-13): `export.py OUT_DIR --with-other-10` writes all 30. The first 20 views stay the same, so their saved tags still match.
+  - `export.py` and `import_tags.py`, as above, with `gate.sim_audit`. The export writes the first 20. If more than 2 of them count as tagged, the other 10 v1 practice conversations (positions 21 to 30) are read too (DEVIATIONS.md, 2026-12-13): `export.py OUT_DIR --with-other-10` writes all 30. The first 20 views stay the same, so their saved tags still match. The audit counts each conversation as a failed one counts: with the agent's first mistake noted as "none", any tag, and with a message number, a tag at a customer message before it (DEVIATIONS.md, 2026-12-24).
 - `final/`: the page for the first pass over the 120 sealed conversations (docs/labeling.md, "The final run"). Not published yet.
   - `index.html`: the page. The answers come after the database changes, tool results show in full, and questions 1 to 4 each take yes, no or unsure, with "Clear". It asks before it drops what a tag holds. A change saved on another device replaces what the page shows, unless a change here is not saved yet: then the page stops saving that conversation and asks for a reload (critique 7, D1). A failed save is tried again by itself, the header counts the ones not saved, and the download keeps working if the connection fails (D3).
   - `export.py`: writes `views.json` and `meta.json` from a blind copy of each sealed task file, made by an allow list (D6). It refuses before the final run is done.
@@ -36,14 +36,14 @@ The code of the phone pages Aakash labels and tags on, with the scripts that fee
 
 The same steps, with these differences.
 
-1. **Export** once the final run is done. It writes the 120 places in the order `gate.final_labels` gives, each with the fingerprint of the view `gate.final_labels show` writes, and the fingerprints of the rubric-final block and the tagging rules (43a8da6eac50 and 5c2808fa04d5 today).
+1. **Export** once the final run is done. It writes the 120 places in the order `gate.final_labels` gives, each with the fingerprint of the view `gate.final_labels show` writes, and the fingerprints of the rubric-final block and the tagging rules (43a8da6eac50 and 29c490d53d1c today).
 
    `uv run python tools/label_pages/final/export.py OUT_DIR`
 
 2. **Publish** with two capabilities and nothing else: `db`, one document per conversation in `answers` (f01 to f120), and `downloads`, for the "Download my answers" button.
-3. **Answer.** A conversation is complete when questions 1 to 4 are yes or no, question 5 has message numbers or "none", and it has tags or "no sign". Unsure is never recorded. A yes to question 2 with a no to question 1 shows the money rule, and the conversation stays open until you change an answer: the page never changes one itself.
+3. **Answer.** A conversation is complete when questions 1 to 4 are yes or no, question 5 has message numbers or "none", and it has tags or "no sign". With tags, it also needs the agent's first mistake: the number of an agent message or tool call, or "none" (DEVIATIONS.md, 2026-12-24). Pressing "No sign" or removing the last tag drops the note. Unsure is never recorded. A yes to question 2 with a no to question 1 shows the money rule, and the conversation stays open until you change an answer: the page never changes one itself.
 4. **Bring the answers back** after every session. "Download my answers" saves one JSON list of the page's records. Where a view cannot download, the page says so and hides the button, and a helper agent pulls the documents instead, as in step 3 of "The steps". Both kinds of pull give the same records.
-5. **Check, then record.** `status --export` counts the conversations the page calls complete and not recorded yet, and shows the hours left. A record the page calls unfinished is left for later and counted. A place recorded already that the page now shows otherwise (other answers, or unfinished again, as after a change to unsure) is named as changed and not recorded again: the gate keeps what was recorded, and the rest are recorded. Any other problem, such as a view that differs, stops the import before it records anything.
+5. **Check, then record.** `status --export` counts the conversations the page calls complete and not recorded yet, and shows the hours left. A record the page calls unfinished is left for later and counted. A place recorded already that the page now shows otherwise (other answers, another note of the agent's first mistake, or unfinished again, as after a change to unsure) is named as changed and not recorded again: the gate keeps what was recorded, and the rest are recorded. Any other problem, such as a view that differs, stops the import before it records anything.
 
    `uv run python -m gate.final_labels status --export PULL`
 
@@ -69,7 +69,7 @@ The same steps, with these differences.
 
 - **Blind data.** Each export refuses a hidden run's name, a difficult-customer style or its text, a name of tau2's caller personas, and a score word. A customer's "reward" in a chat is fine, so that one word alone is refused only as a field name. "reward_info" and the other score words are refused anywhere (critique 7, D8). The lists come from the gate's code and tau2's pack.
 - **The same view.** Each view carries the fingerprint of the text the gate shows (`gate.labels show`, `gate.sim_audit show`, `gate.final_labels show`). An import refuses an answer given on any other view, or under other rules.
-- **All or nothing.** If one document fails a check, nothing is recorded. A document recorded already the same way is skipped; one recorded differently is refused. The final-run import names a changed place instead and records the rest (critique 7, D2).
+- **All or nothing.** If one document fails a check, nothing is recorded. A document recorded already the same way, its note of the agent's first mistake included, is skipped; one recorded differently is refused. The final-run import names a changed place instead and records the rest (critique 7, D2).
 - **Counts only.** The imports print counts and places, never an answer, a quote, a run or a task.
 
 Tests: `tests/test_label_pages.py` and `tests/test_final_page.py`, on the v1 practice run, made-up runs and made-up page documents.

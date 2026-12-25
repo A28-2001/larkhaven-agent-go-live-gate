@@ -4,13 +4,16 @@
     uv run python tools/label_pages/sim_audit/import_tags.py PULL --backup BACKUP_FILE
 
 PULL is the page's saved documents (collection `audit`), pulled by the page's owner (page_docs.py says how
-they may come). A document is {pos, view, rules, none, tags: [{sign, message, quote, instruction}], saved}.
+they may come). A document is {pos, view, rules, none, tags: [{sign, message, quote, instruction}], agent_mistake,
+saved}. agent_mistake is the agent's first mistake as typed, "" when the document has no tags (DEVIATIONS.md,
+2026-12-24).
 
 Each document is checked first: its place in the audit order, the tagging rules it was given under, the view
-it was given on (the fingerprint of the view `gate.sim_audit show` writes), "no sign" or tags but not both, and
-every tag by the rules `gate.sim_audit record` applies. If any check fails, nothing is recorded. A conversation
-recorded already with the same tags is skipped; one recorded differently is a problem, since only a deliberate
-`gate.sim_audit record --replace` changes it. --check records nothing. Before recording, the audit file is
+it was given on (the fingerprint of the view `gate.sim_audit show` writes), "no sign" or tags but not both,
+every tag by the rules `gate.sim_audit record` applies, and with tags the agent's first mistake. If any check
+fails, nothing is recorded. A conversation recorded already with the same tags and the same note of the agent's
+first mistake is skipped; one recorded differently is a problem, since only a deliberate `gate.sim_audit record
+--replace` changes it. --check records nothing. Before recording, the audit file is
 copied to BACKUP_FILE. Prints counts and places only: never a tag, a quote, a run or a task.
 
 Import after every session: the tags count only once they are recorded here.
@@ -30,7 +33,7 @@ sys.path[:0] = [str(HERE.parent), str(HERE.parents[2] / "src")]
 
 from page_docs import read_docs  # noqa: E402
 from gate import sealed_guard, sim_audit  # noqa: E402
-from gate.final_labels import _check_tags  # noqa: E402
+from gate.final_labels import _check_tags, check_agent_mistake  # noqa: E402
 
 Items = list[tuple[str, int]]
 
@@ -45,7 +48,7 @@ def plan(docs: list[dict[str, Any]], items: Items, path: Path) -> tuple[list[dic
             problems.append((n, "no such place in the audit order"))
             continue
         task_id, trial = items[n - 1]
-        why, tags = [], doc.get("tags") or []
+        why, tags, note = [], doc.get("tags") or [], None
         if doc.get("rules") != rules:
             why.append("tagging rules differ")
         if doc.get("view") != hashlib.sha256(sim_audit.view_text(n, task_id, trial).encode()).hexdigest()[:12]:
@@ -60,12 +63,19 @@ def plan(docs: list[dict[str, Any]], items: Items, path: Path) -> tuple[list[dic
             except (SystemExit, AttributeError):  # its message names a message number: places only here.
                 checked = None  # AttributeError: a tag that is not an object
                 why.append("a tag does not meet the tag rules (sign, message, quote, instruction)")
+            else:
+                try:
+                    note = check_agent_mistake(checked, doc.get("agent_mistake"), sim)
+                except SystemExit:  # likewise
+                    why.append("the first mistake is missing, noted without tags, or not an agent message, tool "
+                               "call or none")
         old = done.get((task_id, trial))
         if old is not None and not why:
-            if old["tags"] == checked and old["view_sha256"] == doc["view"] and old["rules_version"] == rules:
+            if (old["tags"] == checked and old.get("agent_mistake") == note and old["view_sha256"] == doc["view"]
+                    and old["rules_version"] == rules):
                 same.append(n)
                 continue
-            why.append("recorded already with other tags")
+            why.append("recorded already with other tags or another first mistake")
         if why:
             problems.append((n, ", ".join(why)))
         else:
@@ -88,7 +98,8 @@ def import_tags(docs: list[dict[str, Any]], items: Optional[Items] = None, path:
         if path.exists():
             shutil.copy2(path, backup)
         for doc in todo:
-            sim_audit.record(doc["pos"], doc.get("tags") or [], doc.get("none") is True, items=items, path=path)
+            sim_audit.record(doc["pos"], doc.get("tags") or [], doc.get("none") is True, items=items, path=path,
+                             agent_mistake=doc.get("agent_mistake"))
     return {"to_record": len(todo), "same": len(same), "recorded": 0 if check_only else len(todo)}
 
 

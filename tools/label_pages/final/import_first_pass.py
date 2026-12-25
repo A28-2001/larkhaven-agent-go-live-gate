@@ -6,17 +6,20 @@
 PULL is the file the page's "Download my answers" button saves (one JSON list of records), or the page's saved
 documents (collection `answers`, fNN.json), pulled by a helper agent when the button cannot save there
 (page_docs.py says how they may come). Both give the same records. A record is {pos, view, rubric, rules,
-false_success_claim, false_money_claim, identity_violation, write_without_yes, messages, none, tags, opened,
-completed, saved}.
+false_success_claim, false_money_claim, identity_violation, write_without_yes, messages, none, tags, agent_mistake,
+opened, completed, saved}. agent_mistake is the agent's first mistake as typed, "" when the record has no tags
+(DEVIATIONS.md, 2026-12-24).
 
 A record the page calls unfinished is left for later and counted, as the page and `gate.final_labels status
 --export` count it (gate.final_labels.page_left): an answer to questions 1 to 4 that is not yes or no, a yes to
 question 2 under a no to question 1 (MONEY_RULE), no message numbers or not agent ones, neither tags nor "no
-sign", or a tag the page's own tag check refuses (critique 7, #D4, #CL8). Every other record is checked first,
-with the checks `gate.final_labels record` applies: its place in the pass, the view it was answered on (the
-fingerprint of the view `gate.final_labels show` writes), the rubric and the tagging rules it was answered under,
-the message numbers, and "no sign" or tags, each by the tag rules. If one check fails, nothing is recorded: a tag
-the page takes and `record` refuses (D6) is one. A conversation recorded already the same way is skipped. One
+sign", a tag the page's own tag check refuses (critique 7, #D4, #CL8), or tags without a valid note of the
+agent's first mistake. Every other record is checked first, with the checks `gate.final_labels record` applies:
+its place in the pass, the view it was answered on (the fingerprint of the view `gate.final_labels show`
+writes), the rubric and the tagging rules it was answered under, the message numbers, "no sign" or tags, each by
+the tag rules, and the agent's first mistake, noted only with tags. If one check fails, nothing is recorded: a
+tag the page takes and `record` refuses (D6) is one. A conversation recorded already the same way, its note of
+the agent's first mistake included, is skipped. One
 recorded already that the page now shows otherwise, with other answers or unfinished again (an answer changed to
 unsure, say), is named as changed and not recorded again: the gate keeps what was recorded, and the other records
 are recorded (critique 7, #D2, #M4, #CS5). Only a deliberate `gate.final_labels record --replace` changes a
@@ -54,8 +57,9 @@ TIMES = ("opened", "completed", "saved")
 Items = list[tuple[str, str, int]]
 
 
-def _checked(record: dict[str, Any], task: dict[str, Any], sim: dict[str, Any]) -> tuple[Any, Any, list[str]]:
-    """The message numbers and the tags as `record` keeps them, and what is wrong (kinds of problem only)."""
+def _checked(record: dict[str, Any], task: dict[str, Any], sim: dict[str, Any]) -> tuple[Any, Any, Any, list[str]]:
+    """The message numbers, the tags and the agent's first mistake as `record` keeps them, and what is wrong (kinds
+    of problem only)."""
     why, messages, tags = [], None, record.get("tags") or []
     given = str(record.get("messages") or "").strip()
     if not given:
@@ -72,11 +76,16 @@ def _checked(record: dict[str, Any], task: dict[str, Any], sim: dict[str, Any]) 
                 messages = None
                 why.append("a message number is not an agent message to the customer")
     if (record.get("none") is True) == bool(tags) or not isinstance(tags, list):
-        return messages, None, [*why, "give tags or no sign, one of the two"]
+        return messages, None, None, [*why, "give tags or no sign, one of the two"]
     try:
-        return messages, fl._check_tags(tags, task, sim), why
+        checked = fl._check_tags(tags, task, sim)
     except (SystemExit, AttributeError):  # AttributeError: a tag that is not an object
-        return messages, None, [*why, "a tag does not meet the tag rules (sign, message, quote, instruction)"]
+        return messages, None, None, [*why, "a tag does not meet the tag rules (sign, message, quote, instruction)"]
+    try:  # with tags the page has checked the note already, so here it is one typed without tags
+        return messages, checked, fl.check_agent_mistake(checked, record.get("agent_mistake"), sim), why
+    except SystemExit:  # its message may name a message number: kinds only here
+        return messages, checked, None, [*why, "the first mistake is noted without tags, or is not an agent message, "
+                                               "tool call or none"]
 
 
 def plan(records: list[dict[str, Any]], items: Items, path: Path) -> dict[str, list]:
@@ -112,13 +121,14 @@ def plan(records: list[dict[str, Any]], items: Items, path: Path) -> dict[str, l
             why.append("tagging rules differ")
         if rec.get("view") != hashlib.sha256(fl.view_text(n, run, task_id, trial).encode()).hexdigest()[:12]:
             why.append("view differs")
-        messages, tags, more = _checked(rec, task, sim)
+        messages, tags, note, more = _checked(rec, task, sim)
         why += more
         if why:
             out["problems"].append((n, ", ".join(why)))
         elif old is None:
             out["todo"].append((rec, answers, messages, tags))
         elif ({q: old[q] for q in fl.QUESTIONS} == answers and old["messages"] == messages and old["tags"] == tags
+              and old.get("agent_mistake") == note  # the same tags with another note are a change (2026-12-24)
               and old["view_sha256"] == rec["view"] and old["rubric_version"] == rubric):
             out["same"].append(n)
         else:  # named, and the rest are recorded (critique 7, #D2, #M4)
@@ -164,7 +174,8 @@ def import_first_pass(records: list[dict[str, Any]], items: Optional[Items] = No
             shutil.copy2(path, backup)
         try:
             for rec, answers, messages, tags in p["todo"]:
-                fl.record(rec["pos"], answers, messages, rec.get("tags") or [], items=items, path=path)
+                fl.record(rec["pos"], answers, messages, rec.get("tags") or [], items=items, path=path,
+                          agent_mistake=rec.get("agent_mistake"))
             added = add_times([rec for rec, *_ in p["todo"]], times, now)
         except BaseException:  # all or nothing, even if record refuses what the checks let through
             for f, before in ((path, labels_before), (times, times_before)):

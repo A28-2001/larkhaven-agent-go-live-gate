@@ -133,13 +133,17 @@
     </section>
     <section id="tagSection">
       <h2>Simulator tags</h2>
-      <p class="note">Tag a sign only with the customer's message number, a quote of it, and the instruction it breaks. An ending the agent caused is not a tag.</p>
+      <p class="note">Tag a sign only with the customer's message number, a quote of it, and the instruction it breaks. Tag it even after an agent mistake. Then note the agent's first mistake.</p>
       <div class="choices">
         <button type="button" id="noneBtn" aria-pressed="false">No sign</button>
         <button type="button" id="addBtn">Add a tag</button>
       </div>
       <div id="confirm" aria-live="polite"></div>
       <div class="tags" id="tags"></div>
+      <div id="mistakeField" style="margin-top:10px" hidden>
+        <label>The agent's first mistake: its message number, or none<input type="text" id="mistake" maxlength="40" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <span class="check" id="mistakeCheck"></span>
+      </div>
     </section>
     <section>
       <p class="done" id="doneLine" aria-live="polite"></p>
@@ -206,6 +210,30 @@ const Rules = (() => {
     const agent = agentNums(item), wrong = list.find((n) => !agent.has(n));
     return wrong === undefined ? "" : `Message ${wrong} is not an agent message to the customer.`;
   }
+  // The agent's first mistake (DEVIATIONS.md, 2026-12-24), noted once a conversation has a tag, read as the gate
+  // reads it (gate.final_labels.read_agent_mistake): plain digits 0 to 9 for a number, or "none" in any case, with
+  // only the gate's NOTE_SPACES around it, never what trim() also takes away. null: nothing typed, never "none";
+  // undefined: neither, such as two numbers. The number is an agent message or an agent tool call.
+  const NOTE_SPACES = " \t\n\r\f\v";
+  function readMistake(text) {
+    const s = typeof text === "string" ? text : "";
+    let a = 0, b = s.length;
+    while (a < b && NOTE_SPACES.includes(s[a])) a++;
+    while (b > a && NOTE_SPACES.includes(s[b - 1])) b--;
+    const v = s.slice(a, b).toLowerCase();
+    if (!v) return null;
+    if (v === "none") return "none";
+    return /^[0-9]+$/.test(v) ? Number(v) : undefined;
+  }
+  const agentSteps = (item) => new Set(item.chat.filter((c) => c.k === "agent" || c.k === "call").map((c) => c.n));
+  function mistakeProblem(item, text) {
+    const v = readMistake(text);
+    if (v === null) return "Give the agent's first mistake, or none.";
+    if (v === undefined) return "The agent's first mistake is one message number, or none.";
+    return v === "none" || agentSteps(item).has(v) ? "" : `Message ${v} is not an agent message or tool call.`;
+  }
+  // No tags, no note: the note goes once "No sign" is pressed or the last tag is gone.
+  const dropNote = (d) => { if (d.none || !d.tags.length) d.agent_mistake = ""; };
   // MONEY_RULE: a yes to question 2 is also a yes to question 1. The page never changes an answer itself.
   const moneyBroken = (d) => d.false_money_claim === "yes" && d.false_success_claim === "no";
   function left(item, d) {  // what is left before the conversation is complete; nothing left: complete
@@ -215,7 +243,10 @@ const Rules = (() => {
     const m = messagesProblem(item, d.messages);
     if (m) out.push(m);
     if (!d.none && !d.tags.length) out.push('Add a tag, or press "No sign".');
-    else if (!d.none) { const k = d.tags.findIndex((t) => tagProblem(item, t)); if (k >= 0) out.push(`Tag ${k + 1} is not complete.`); }
+    else if (!d.none) {
+      const k = d.tags.findIndex((t) => tagProblem(item, t)); if (k >= 0) out.push(`Tag ${k + 1} is not complete.`);
+      const n = mistakeProblem(item, d.agent_mistake); if (n) out.push(n);
+    }
     return out;
   }
   function fromRecord(a) {  // a saved record, as the page edits it
@@ -223,6 +254,7 @@ const Rules = (() => {
     const d = {
       messages: typeof a.messages === "string" ? a.messages : "", none: a.none === true,
       tags: Array.isArray(a.tags) ? a.tags.map((t) => { t = t || {}; return { sign: String(t.sign || ""), message: Number.isInteger(t.message) ? t.message : null, quote: String(t.quote || ""), instruction: String(t.instruction || "") }; }) : [],
+      agent_mistake: typeof a.agent_mistake === "string" ? a.agent_mistake : "",
       opened: typeof a.opened === "string" ? a.opened : null, completed: typeof a.completed === "string" ? a.completed : null,
     };
     for (const q of Q) d[q] = VALUES.includes(a[q]) ? a[q] : "";
@@ -233,14 +265,16 @@ const Rules = (() => {
     return Q.some((q) => d[q]) || d.messages.trim() || d.none || d.tags.length ? "partial" : "open";
   }
   // The record saved for a conversation, and the format "Download my answers" lists: the four answers, the
-  // message numbers, the tags or "no sign", the view, rubric and tag-rules fingerprints, and three times in UTC:
-  // first opened, first complete, last saved. "unsure" and "" are saved as they are; the import leaves them.
+  // message numbers, the tags or "no sign", with tags the agent's first mistake as typed ("" without them), the
+  // view, rubric and tag-rules fingerprints, and three times in UTC: first opened, first complete, last saved.
+  // "unsure" and "" are saved as they are; the import leaves them.
   function bodyOf(item, d, meta, saved) {
     const out = { pos: item.pos, view: item.view, rubric: meta.rubric_version, rules: meta.rules_version };
     for (const q of Q) out[q] = d[q];
     out.messages = d.messages.slice(0, 300);
     out.none = d.none;
     out.tags = d.none ? [] : d.tags.map((t) => ({ sign: t.sign, message: t.message, quote: t.quote.slice(0, 600), instruction: t.instruction.slice(0, 600) }));
+    out.agent_mistake = d.none || !d.tags.length ? "" : d.agent_mistake;  // the field takes 40 characters
     out.opened = d.opened; out.completed = d.completed; out.saved = saved;
     return out;
   }
@@ -262,13 +296,15 @@ const Rules = (() => {
   const NO_RETRY = ["invalid_argument", "quota_exceeded", "revoked", "not_granted", "capability_disabled",
                     "capability_removed", "transform_error"];
   const retryDelay = (tries, r) => Math.round(Math.min(60000, 2000 * 2 ** (tries - 1)) * (0.75 + r / 2));
-  return { Q, VALUES, norm, customerMsgs, tagProblem, hasContent, parseMessages, messagesProblem, moneyBroken, left,
-           fromRecord, stateOf, bodyOf, markOpened, markCompleted, canon, changedElsewhere, NO_RETRY, retryDelay };
+  return { Q, VALUES, norm, customerMsgs, tagProblem, hasContent, parseMessages, messagesProblem, readMistake,
+           mistakeProblem, dropNote, moneyBroken, left, fromRecord, stateOf, bodyOf, markOpened, markCompleted, canon,
+           changedElsewhere, NO_RETRY, retryDelay };
 })();
 </script>
 <script>
 (() => {
-  const { Q, VALUES, customerMsgs, tagProblem, hasContent, messagesProblem, moneyBroken, left, fromRecord } = Rules;
+  const { Q, VALUES, customerMsgs, tagProblem, hasContent, messagesProblem, mistakeProblem, dropNote, moneyBroken, left,
+          fromRecord } = Rules;
   const CANNOT = "This view cannot download. Your answers still save on the page.";
   // drafts: what the page shows, per conversation. bodies: the last record this page saved. confirm: a removal
   // waiting for a yes, { pos, kind: "none" } or { pos, kind: "remove", k }. Nothing a tag holds is dropped
@@ -409,6 +445,15 @@ const Rules = (() => {
         ${foot}
       </div>`;
     }).join("");
+    const field = $("mistakeField"), note = $("mistake");  // shown once the conversation has a tag
+    field.hidden = d.none || !d.tags.length; note.disabled = off();
+    if (note.value !== d.agent_mistake) note.value = d.agent_mistake;
+    renderMistakeCheck();
+  }
+  function renderMistakeCheck() {
+    const item = S.items[S.idx], d = shown(item), el = $("mistakeCheck"), problem = mistakeProblem(item, d.agent_mistake);
+    el.className = "check " + (problem ? "no" : "ok");
+    el.textContent = problem || "Complete.";
   }
   function askFirst(item, ask) {  // show the question and put the focus on "Keep", the safe answer
     S.confirm = { pos: item.pos, ...ask }; renderTags();
@@ -547,7 +592,7 @@ const Rules = (() => {
     if (b.dataset.confirm) {
       if (b.dataset.confirm === "yes" && ask) {
         if (ask.kind === "none") { d.none = true; d.tags = []; } else d.tags.splice(ask.k, 1);
-        renderTags(); touched(item); $(ask.kind === "none" ? "noneBtn" : "addBtn").focus(); return;
+        dropNote(d); renderTags(); touched(item); $(ask.kind === "none" ? "noneBtn" : "addBtn").focus(); return;
       }
       renderTags();  // kept: the focus goes back to the button that asked
       const back = ask && ask.kind === "remove" ? document.querySelector(`[data-remove="${ask.k}"]`) : $("noneBtn");
@@ -556,13 +601,13 @@ const Rules = (() => {
     }
     if (b.id === "noneBtn") {
       if (!d.none && d.tags.some(hasContent)) { askFirst(item, { kind: "none" }); return; }
-      d.none = !d.none; if (d.none) d.tags = []; renderTags(); touched(item); return;
+      d.none = !d.none; if (d.none) d.tags = []; dropNote(d); renderTags(); touched(item); return;
     }
     if (b.id === "addBtn") { d.none = false; d.tags.push({ sign: "", message: null, quote: "", instruction: "" }); renderTags(); touched(item); return; }
     if (b.dataset.remove !== undefined) {
       const k = Number(b.dataset.remove);
       if (hasContent(d.tags[k])) { askFirst(item, { kind: "remove", k }); return; }
-      d.tags.splice(k, 1); renderTags(); touched(item); return;
+      d.tags.splice(k, 1); dropNote(d); renderTags(); touched(item); return;
     }
     if (b.dataset.sign) { d.tags[Number(b.dataset.tag)].sign = b.dataset.sign; renderTags(); touched(item); return; }
     if (ask) renderTags();
@@ -583,6 +628,7 @@ const Rules = (() => {
     const el = ev.target, item = S.items[S.idx];
     if (!item || off()) return;
     if (el.id === "messages") { draftOf(item).messages = el.value; renderMessagesCheck(); touched(item, true); return; }
+    if (el.id === "mistake") { draftOf(item).agent_mistake = el.value; renderMistakeCheck(); touched(item, true); return; }
     if (el.tagName !== "TEXTAREA" || el.dataset.tag === undefined) return;
     const t = draftOf(item).tags[Number(el.dataset.tag)];
     t[el.dataset.field] = el.value;

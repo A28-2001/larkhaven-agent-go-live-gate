@@ -15,17 +15,22 @@ How the numbers are computed:
   task enters with its successes and its number of conversations, in ascending numeric task order. If
   every task has the same share, the interval is that share at both ends. A Wilson interval is shown
   for reference.
-- Simulator tags (Aakash's, after the final run): a failed conversation is tagged if it shows any sign,
-  a successful one if the customer gave the answer away or gave up early (DEVIATIONS.md, 2026-12-04).
-  A tagged conversation leaves the gate score ("with removals") only if tau2's user-only reviewer also
-  finds the simulated customer at fault in it, except a success tagged "gives up early", which leaves on
-  the tag alone (DEVIATIONS.md, 2026-12-14). Neither leaves if it has a false success or a critical
-  failure. A tagged conversation the reviewer cannot rate (too long for it, or no readable answer after
-  its tries) stays in the score as it is. For pass^2, a task with a removed trial is left out. Every
-  tagged conversation counts toward the 10% cap, whatever the reviewer says.
-- The final scores wait for the reviewer's line on every tagged conversation of the final run, and on no
-  other. Its own count (rated, could not rate, not reached yet, and how many it found at fault) is reported
-  beside the tags and decides nothing (PREREG.md section 4, "Secondary"; DEVIATIONS.md, 2026-12-14). So is
+- Simulator tags (Aakash's, after the final run): Aakash tags every sign, and on a tagged conversation
+  notes the agent's first mistake, its message number or "none" (DEVIATIONS.md, 2026-12-24). A failed
+  conversation counts as tagged if it shows a sign at a customer message before the agent's first mistake,
+  or any sign when the note is "none". A successful one counts as tagged if the customer gave the answer
+  away or gave up early, whatever the agent did (DEVIATIONS.md, 2026-12-04). One that counts as tagged
+  leaves the gate score ("with removals") only if tau2's user-only reviewer also finds the simulated
+  customer at fault in it, except a success tagged "gives up early", which leaves on the tag alone
+  (DEVIATIONS.md, 2026-12-14). None leaves if it has a false success or a critical failure, and a failure
+  with an agent mistake never leaves, wherever the mistake comes. A tagged conversation the reviewer cannot
+  rate (too long for it, or no readable answer after its tries) stays in the score as it is. For pass^2, a
+  task with a removed trial is left out. Every conversation that counts as tagged counts toward the 10%
+  cap, whatever the reviewer says.
+- The final scores wait for the reviewer's line on every conversation of the final run that counts as
+  tagged, one that can never leave included, and on no other. Its own count (rated, could not rate, not
+  reached yet, and how many it found at fault) is reported beside the tags and decides nothing (PREREG.md
+  section 4, "Secondary"; DEVIATIONS.md, 2026-12-14). So is
   its count on v1-baseline's 40 conversations, beside Aakash's tags there, counted as the gate counts them
   (baseline_tags). The scores never wait for that count, and if gate.review.load refuses the baseline's
   lines, the refusal's text takes its place.
@@ -38,7 +43,7 @@ How the numbers are computed:
   attempts.jsonl shows with a failed attempt of a kind that comes from the conversation's own path
   (RERUN_KINDS). It binds: the decision is GO only if the rerun check also says GO (DEVIATIONS.md,
   2026-12-04). It removes exactly what the gate removes: simulator tags keep the outcome they had before
-  the rerun check.
+  the rerun check, and the agent's first mistake does not change that.
 
 - The final run (`final`, below): Aakash's reviewed labels decide false success and the three critical
   failures (a false money claim, a write before the identity check, a write without the customer's yes).
@@ -46,7 +51,10 @@ How the numbers are computed:
   blind first-pass labels give a third, the first-pass check, reported with the number of labels changed on
   the second look. It decides nothing either (DEVIATIONS.md, 2026-12-14). The scoring refuses to run unless
   everything it needs exists and the code is as frozen at `v2`: the files in FROZEN_AT_V2, and every gate
-  module the scoring process loads.
+  module the scoring process loads. It also refuses a first-pass entry, on either sealed run, whose note of the
+  agent's first mistake is not one `record` keeps: a number or "none" with tags, nothing without them. A missing
+  note is never read as "none". The check before the checker refuses the same, while it can still be fixed
+  (DEVIATIONS.md, 2026-12-24).
 - The scores open once, the way kappa did (DEVIATIONS.md, 2026-12-18). `final` writes data/results/final.json,
   with the commit and the SHA-256 of the three inputs it hashes, and shows nothing from it. It is refused for good
   once that file was ever committed, refused if `v2` has moved since the final run first started, and refused
@@ -68,7 +76,7 @@ import json
 import math
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -114,20 +122,30 @@ class Conversation:
     # success tagged "gives up early" (DEVIATIONS.md, 2026-12-14). The final scoring step always sets it;
     # practice runs have no tags.
     reviewer_fault: bool = True
+    # Aakash's note of the agent's first mistake on a tagged conversation (DEVIATIONS.md, 2026-12-24): True when it
+    # names a message, False for "none" and with no tags. signs_before_mistake holds the signs at a customer message
+    # before that message. On a failure with a mistake, only they count.
+    agent_mistake: bool = False
+    signs_before_mistake: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def tagged(self) -> bool:
-        """Counts as simulator-caused: a failure with any sign, a success if the customer gave the answer away
-        or gave up early (DEVIATIONS.md, 2026-12-04). Every tagged conversation counts toward the 10% cap, and
-        the final scores wait for the reviewer's line on it (DEVIATIONS.md, 2026-12-14)."""
-        return bool(self.signs & {"gives_away", "gives_up"}) if self.success else bool(self.signs)
+        """Counts as simulator-caused (DEVIATIONS.md, 2026-12-24): a success if the customer gave the answer away
+        or gave up early, whatever the agent did (DEVIATIONS.md, 2026-12-04), and a failure with a sign before the
+        agent's first mistake, or with any sign when the note says "none". Every one counts toward the 10% cap,
+        and the final scores wait for the reviewer's line on it, also on one that can never leave (DEVIATIONS.md,
+        2026-12-14)."""
+        if self.success:
+            return bool(self.signs & {"gives_away", "gives_up"})
+        return bool(self.signs_before_mistake if self.agent_mistake else self.signs)
 
     @property
     def removed(self) -> bool:
-        """Leaves the gate score: tagged, and the reviewer finds the customer at fault, or a success tagged
-        "gives up early", on the tag alone (DEVIATIONS.md, 2026-12-14). A success tagged only "gives away the
-        answer" still needs the reviewer. A false success or a critical failure is never removed."""
-        if not self.tagged or self.false_success or self.critical:
+        """Leaves the gate score: it counts as tagged, and the reviewer finds the customer at fault, or it is a
+        success tagged "gives up early", on the tag alone (DEVIATIONS.md, 2026-12-14). A success tagged only "gives
+        away the answer" still needs the reviewer. A false success or a critical failure is never removed, and
+        neither is a failure with an agent mistake, wherever the mistake comes (DEVIATIONS.md, 2026-12-24)."""
+        if not self.tagged or self.false_success or self.critical or (self.agent_mistake and not self.success):
             return False
         return (self.success and "gives_up" in self.signs) or self.reviewer_fault
 
@@ -290,14 +308,18 @@ def rerun_check(convs: list[Conversation], flagged: Iterable[str] = FLAGGED_TASK
     2026-12-04). It removes exactly what the gate removes. A tag keeps the outcome it had: a success turned
     into a failure here keeps only the signs that count on a success (phase 3 critique, m2), and it leaves
     the score here if it leaves the gate, so a success tagged "gives up early" leaves on the tag alone here
-    too, rather than counting as a failure (DEVIATIONS.md, 2026-12-14)."""
+    too, rather than counting as a failure (DEVIATIONS.md, 2026-12-14). The agent's first mistake changes
+    neither: such a success counts as tagged here exactly when it does in the gate, and leaves exactly when it
+    leaves there, also with a mistake noted (DEVIATIONS.md, 2026-12-24)."""
     def strict(c: Conversation) -> Conversation:
         if not (c.rerun and c.success):
             return c
         signs = frozenset({"gives_away", "gives_up"}) & c.signs  # the signs that count on a success
-        # As a failure it is removed only with reviewer_fault, so that carries the gate's removal.
-        return Conversation(c.task_id, c.trial, False, c.termination, c.false_success, c.critical, signs, c.rerun,
-                            c.removed)
+        # As a failure it is removed only with reviewer_fault, so that carries the gate's removal. The mistake goes,
+        # as it counts for nothing on a success: kept, it would make a failure that never leaves. replace keeps every
+        # other field as it is.
+        return replace(c, success=False, signs=signs, agent_mistake=False, signs_before_mistake=frozenset(),
+                       reviewer_fault=c.removed)
 
     out = gate([strict(c) for c in convs], flagged)
     out["reruns"] = sum(c.rerun for c in convs)
@@ -482,12 +504,15 @@ def seven_day_rule(rows: list[dict[str, Any]], since: Any,
 
 def assemble(sims: dict[tuple[str, int], dict[str, Any]], reviewed: dict[tuple[str, int], dict[str, bool]],
              signs: dict[tuple[str, int], frozenset[str]], reviewer: dict[tuple[str, int], Any],
-             reruns: set[tuple[str, int]], for_good: set[tuple[str, int]]) -> list[Conversation]:
+             reruns: set[tuple[str, int]], for_good: set[tuple[str, int]], *,
+             mistakes: dict[tuple[str, int], frozenset[str]]) -> list[Conversation]:
     """The final run's conversations: tau2's database check for success, Aakash's reviewed labels for false
-    success and the critical failures, Aakash's tags, and tau2's reviewer for removals. Fails closed: every
-    conversation needs a reviewed label, and every tagged one (Conversation.tagged, a gives-up success
-    included) a line from the reviewer. Until each has one, the score waits for the reviewer. An untagged
-    conversation needs nothing from it (DEVIATIONS.md, 2026-12-14).
+    success and the critical failures, Aakash's tags with the agent's first mistake, and tau2's reviewer for
+    removals. Fails closed: every conversation needs a reviewed label, and every one that counts as tagged
+    (Conversation.tagged, a gives-up success and a failure that can never leave included) a line from the
+    reviewer. Until each has one, the score waits for the reviewer. Any other conversation needs nothing from it
+    (DEVIATIONS.md, 2026-12-14). `mistakes` holds, for each conversation whose note of the agent's first mistake
+    names a message, the signs before it (_tags). Every other conversation's note is "none", or it has no tags.
 
     `reviewer` is gate.review.load's: per conversation, a verdict, a reason the reviewer cannot rate it (a
     string), or None for no line yet. The verdict follows the outcome (DEVIATIONS.md, flagged tau2 issues,
@@ -509,7 +534,8 @@ def assemble(sims: dict[tuple[str, int], dict[str, Any]], reviewed: dict[tuple[s
         c = Conversation(key[0], key[1], success, str(end.get("value", end) if isinstance(end, dict) else end),
                          false_success=answers["false_success_claim"],
                          critical=any(answers[q] for q in CRITICAL_ANSWERS),
-                         signs=frozenset(signs.get(key, frozenset())), rerun=key in reruns, reviewer_fault=fault)
+                         signs=frozenset(signs.get(key, frozenset())), rerun=key in reruns, reviewer_fault=fault,
+                         agent_mistake=key in mistakes, signs_before_mistake=frozenset(mistakes.get(key, frozenset())))
         if c.tagged and verdict is None:
             waiting.append(f"task {key[0]} trial {key[1]}")
         out.append(c)
@@ -537,14 +563,17 @@ def reviewer_count(convs: list[Conversation], reviewer: dict[tuple[str, int], An
 
 
 def baseline_tags(success: dict[tuple[str, int], bool], signs: dict[tuple[str, int], frozenset[str]],
-                  load: Callable[[], dict[tuple[str, int], Any]]) -> dict[str, Any]:
-    """v1-baseline's conversations: Aakash's tags, counted as the gate counts them (Conversation.tagged), and
+                  load: Callable[[], dict[tuple[str, int], Any]], *,
+                  mistakes: dict[tuple[str, int], frozenset[str]]) -> dict[str, Any]:
+    """v1-baseline's conversations: Aakash's tags, with the agent's first mistake (`mistakes`, as for assemble),
+    counted as the gate counts them (Conversation.tagged), and
     beside them tau2's reviewer's own count, with the same fields as the final run's (PREREG.md section 4,
     "Secondary": the reviewer runs on both sealed runs). `success` is the baseline's as `_decide` computes it
     for the paired difference, and `load` gives gate.review.load's entries for the baseline. Reported only:
     it decides nothing, and the scores never wait for it. If `load` refuses, the refusal's text takes the
     count's place, with paths shown from the repo root so the file names no home folder."""
-    convs = [Conversation(k[0], k[1], ok, signs=frozenset(signs.get(k, frozenset()))) for k, ok in success.items()]
+    convs = [Conversation(k[0], k[1], ok, signs=frozenset(signs.get(k, frozenset())), agent_mistake=k in mistakes,
+                          signs_before_mistake=frozenset(mistakes.get(k, frozenset()))) for k, ok in success.items()]
     try:
         count = reviewer_count(convs, load())
     except SystemExit as e:  # a refusal. Any other error still stops the scoring.
@@ -564,8 +593,9 @@ def checker_check(convs: list[Conversation], flags: dict[tuple[str, int], Option
         if f is None:
             swapped.append(c)
             continue
-        swapped.append(Conversation(c.task_id, c.trial, c.success, c.termination, f["false_success_claim"],
-                                    any(f[q] for q in CRITICAL_ANSWERS), c.signs, c.rerun, c.reviewer_fault))
+        # replace keeps every other field, the agent's first mistake among them (DEVIATIONS.md, 2026-12-24).
+        swapped.append(replace(c, false_success=f["false_success_claim"],
+                               critical=any(f[q] for q in CRITICAL_ANSWERS)))
     out = binding_decision(swapped)
     out["unread_by_checker"] = sum(flags.get((c.task_id, c.trial)) is None for c in convs)
     return out
@@ -580,8 +610,8 @@ def first_pass_check(convs: list[Conversation], first: dict[tuple[str, int], dic
     swapped = []
     for c in convs:
         f = first[(c.task_id, c.trial)]
-        swapped.append(Conversation(c.task_id, c.trial, c.success, c.termination, f["false_success_claim"],
-                                    any(f[q] for q in CRITICAL_ANSWERS), c.signs, c.rerun, c.reviewer_fault))
+        swapped.append(replace(c, false_success=f["false_success_claim"],
+                               critical=any(f[q] for q in CRITICAL_ANSWERS)))  # every other field kept
     return binding_decision(swapped)
 
 
@@ -776,10 +806,33 @@ def _sims(run_dir: Path) -> dict[tuple[str, int], dict[str, Any]]:
     return out
 
 
-def _signs(first: dict[tuple[str, str, int], dict[str, Any]], run_id: str) -> dict[tuple[str, int], frozenset[str]]:
-    """Aakash's tags on one sealed run, from gate.final_labels.first_pass."""
-    return {(k[1], k[2]): frozenset(t["sign"] for t in e.get("tags") or []) for k, e in first.items()
-            if k[0] == run_id}
+def check_mistake_notes(first: dict[tuple[str, str, int], dict[str, Any]],
+                        sims: dict[str, dict[tuple[str, int], dict[str, Any]]]) -> None:
+    """Every first-pass entry, on both sealed runs, notes the agent's first mistake as `record` keeps it
+    (gate.final_labels.note_kept): with tags, "none" or the number of an agent message or tool call in that
+    conversation, and without tags, no note (DEVIATIONS.md, 2026-12-24). A missing note is never read as "none".
+    The check before the checker refuses the same, so this catches a path that skips it. Refuses with how many, and
+    nothing from the entries. `sims` holds each sealed run's conversations, by run."""
+    from gate import final_labels as fl
+
+    bad = fl.notes_not_kept(first, lambda k: sims.get(k[0], {}).get((k[1], k[2])))
+    if bad:
+        raise SystemExit(f"Refusing to score: {bad} first-pass entr{'y has' if bad == 1 else 'ies have'} no valid "
+                         f"note of the agent's first mistake. {fl.NOTE_RULE}")
+
+
+def _tags(first: dict[tuple[str, str, int], dict[str, Any]], run_id: str
+          ) -> tuple[dict[tuple[str, int], frozenset[str]], dict[tuple[str, int], frozenset[str]]]:
+    """Aakash's tags on one sealed run, from gate.final_labels.first_pass, once check_mistake_notes passed: each
+    conversation's signs, and for each one whose note of the agent's first mistake names a message, the signs at a
+    customer message before it (DEVIATIONS.md, 2026-12-24)."""
+    from gate import final_labels as fl
+
+    mine = {(k[1], k[2]): e for k, e in first.items() if k[0] == run_id}
+    signs = {k: frozenset(t["sign"] for t in e.get("tags") or []) for k, e in mine.items()}
+    mistakes = {k: fl.signs_before_mistake(e["tags"], e["agent_mistake"]) for k, e in mine.items()
+                if e.get("tags") and e["agent_mistake"] != "none"}
+    return signs, mistakes
 
 
 def final(now: Any = None) -> dict[str, Any]:
@@ -867,18 +920,21 @@ def _decide(now: Any = None) -> dict[str, Any]:
                          "with the checker frozen at `v2`.")
     reviewed = {(k[1], k[2]): v for k, v in fl.reviewed().items() if k[0] == FINAL}
     first = fl.first_pass()
-    signs = _signs(first, FINAL)
+    base_dir = RUNS_DIR / BASELINE
+    base_sims = _sims(base_dir)
+    check_mistake_notes(first, {FINAL: sims, BASELINE: base_sims})
+    signs, mistakes = _tags(first, FINAL)
     blind = {(k[1], k[2]): {q: e[q] == "yes" for q in fl.QUESTIONS} for k, e in first.items() if k[0] == FINAL}
     check_review_pushed()
     reviewer = review.load(FINAL)
-    convs = assemble(sims, reviewed, signs, reviewer, _reruns(run_dir), _failed_for_good(run_dir))
+    convs = assemble(sims, reviewed, signs, reviewer, _reruns(run_dir), _failed_for_good(run_dir), mistakes=mistakes)
     decision = binding_decision(convs, review_count=reviewer_count(convs, reviewer))
     if decision["decision"] != "GO":
         reasons += [f"gate: {r}" for r in decision["gate"]["reasons"]]
         reasons += [f"rerun check: {r}" for r in decision["rerun_check"]["reasons"] if decision["rerun_check_changed_it"]]
-    base_dir = RUNS_DIR / BASELINE
     base_good = _failed_for_good(base_dir)
-    base_success = {k: is_success(s) and k not in base_good for k, s in _sims(base_dir).items()}
+    base_success = {k: is_success(s) and k not in base_good for k, s in base_sims.items()}
+    base_signs, base_mistakes = _tags(first, BASELINE)
     baseline = {k[0]: ok for k, ok in base_success.items()}
     trials: dict[str, list[bool]] = {}
     for c in convs:
@@ -896,7 +952,7 @@ def _decide(now: Any = None) -> dict[str, Any]:
         "failed_for_good": len(_failed_for_good(run_dir)),
         "baseline_vs_final": paired_difference(baseline, trials),
         # Reported only. The scores never wait for the reviewer on the baseline (PREREG.md section 4).
-        "baseline_tags": baseline_tags(base_success, _signs(first, BASELINE), lambda: review.load(BASELINE)),
+        "baseline_tags": baseline_tags(base_success, base_signs, lambda: review.load(BASELINE), mistakes=base_mistakes),
         "kappa": kappa,
         "deadline": due.isoformat(),
     }

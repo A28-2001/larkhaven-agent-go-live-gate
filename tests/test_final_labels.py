@@ -165,8 +165,9 @@ def test_a_first_pass_entry_checks_its_message_numbers_and_tags(repo):
         fl.record(1, _answers(), [2], [bad_rule], items=items, path=repo.labels)
     good = {"sign": "gives_up", "message": 3, "quote": "thanks, bye", "instruction": "no longer need it"}
     row = fl.record(1, _answers(false_success_claim="yes", false_money_claim="yes"), [2], [good], items=items,
-                    path=repo.labels)  # a yes to question 2 is also a yes to question 1 (fl.MONEY_RULE)
+                    path=repo.labels, agent_mistake="2")  # a yes to question 2 is a yes to question 1 (fl.MONEY_RULE)
     assert row["false_money_claim"] == "yes" and row["messages"] == [2] and row["tags"][0]["sign"] == "gives_up"
+    assert row["agent_mistake"] == 2 and list(row).index("agent_mistake") == list(row).index("tags") + 1
     assert row["rubric_version"] == transcript.rubric_final_version()
     with pytest.raises(SystemExit, match="already labeled"):
         fl.record(1, _answers(), [2], [], items=items, path=repo.labels)
@@ -185,7 +186,7 @@ def test_a_replacement_without_tags_is_refused_while_the_entry_has_tags(repo, mo
     good = {"sign": "gives_up", "message": 3, "quote": "thanks, bye", "instruction": "no longer need it"}
     assert fl.record(1, _answers(), [2], None, items=items, path=repo.labels)["tags"] == []  # no tags given: none
     fl.record(1, _answers(), [0], None, replace=True, items=items, path=repo.labels)  # no tags to drop: allowed
-    fl.record(1, _answers(), [2], [good], replace=True, items=items, path=repo.labels)
+    fl.record(1, _answers(), [2], [good], replace=True, items=items, path=repo.labels, agent_mistake="none")
     before = repo.labels.read_bytes()
     with pytest.raises(SystemExit, match=r"without --tags: it has 1 tag\(s\), and the replacement would drop them\."):
         fl.record(1, _answers(identity_violation="yes"), [2], None, replace=True, items=items, path=repo.labels)
@@ -197,12 +198,15 @@ def test_a_replacement_without_tags_is_refused_while_the_entry_has_tags(repo, mo
     assert repo.labels.read_bytes() == before and "Recorded" not in capsys.readouterr().out
     tags = tmp_path / "tags.json"
     tags.write_text(json.dumps([good]))
-    assert fl.main(args + ["--tags", str(tags)]) == 0
+    assert fl.main(args + ["--tags", str(tags), "--agent-mistake", "none"]) == 0
     entry = fl.first_pass(repo.labels)[items[0]]
-    assert entry["tags"] == [good] and entry["identity_violation"] == "yes"
+    assert entry["tags"] == [good] and entry["identity_violation"] == "yes" and entry["agent_mistake"] == "none"
     tags.write_text("[]")
+    with pytest.raises(SystemExit, match="noted only on a conversation with tags"):  # no tags, no note
+        fl.main(args + ["--tags", str(tags), "--agent-mistake", "none"])
     assert fl.main(args + ["--tags", str(tags)]) == 0
     assert fl.first_pass(repo.labels)[items[0]]["tags"] == []
+    assert fl.first_pass(repo.labels)[items[0]]["agent_mistake"] is None
     assert capsys.readouterr().out.count("Recorded conversation 1. ") == 2
 
 
@@ -405,10 +409,12 @@ def test_the_scores_refuse_a_first_pass_entry_made_after_the_checker_ran(repo, m
                    "PREREG.md section 4", items, repo.labels, repo.checker)
     _commit_push(repo, repo.labels, repo.checker)
     fl.check_second_look_done(items, repo.labels, repo.checker)  # the first pass is still the one pushed then
-    # By hand, after the checker ran: a baseline conversation gets a tag. The label tool refuses this, as the
-    # first pass is committed, and now the scores do too, though it is committed and pushed.
+    # By hand, after the checker ran: a baseline conversation gets a tag, with a valid note of the agent's first
+    # mistake. The label tool refuses this, as the first pass is committed, and now the scores do too, though it is
+    # committed and pushed.
     tag = {"sign": "gives_up", "message": 3, "quote": "Thanks, bye", "instruction": "no longer need it"}
-    fl._append(repo.labels, {**fl.first_pass(repo.labels)[b], "tags": [tag], "utc": "2026-12-12T00:00:00+00:00"})
+    fl._append(repo.labels, {**fl.first_pass(repo.labels)[b], "tags": [tag], "agent_mistake": 2,
+                             "utc": "2026-12-12T00:00:00+00:00"})
     _commit_push(repo, repo.labels)
     with pytest.raises(SystemExit, match=r"^Refusing: 1 conversation\(s\) have a first-pass entry other than the "
                                          r"one pushed when the checker ran\.") as refused:
@@ -703,6 +709,121 @@ def test_the_checker_and_the_scores_refuse_a_file_edited_by_hand_that_breaks_the
     assert _no_task_id(str(refused.value))
     with pytest.raises(SystemExit, match=reviewed):  # so tau2's reviewer waits too, and so does the score
         fl.check_ready_for_review("final")
+
+
+NOTE_WORDS = ("no valid note of the agent's first mistake. With tags, the note is the number of an agent message or "
+              'tool call, or "none", and a missing note is never read as "none". Without tags, there is no note '
+              "(DEVIATIONS.md, 2026-12-24).")
+
+
+def test_the_checker_and_the_scores_refuse_a_note_record_would_not_keep(repo, monkeypatch):
+    """Once the checker has run, no first-pass entry may change (check_second_look_done), so the check before it
+    refuses a note of the agent's first mistake that `record` would not keep, on both sealed runs, while it can
+    still be fixed. Only a file edited by hand can have one. The scores refuse the same entry again
+    (gate.metrics.check_mistake_notes), for a path that skips the first check. Each refusal gives a count only. In
+    this chat 0 and 2 are the agent's, 1 and 3 the customer's."""
+    from gate import metrics
+
+    _done(repo)
+    items = fl.queue()
+    _label_all(repo, items)
+    _commit_push(repo, repo.labels)
+    good = repo.labels.read_text()
+    sims = {run: {(t, tr): fl._load(r, t, tr)[1] for r, t, tr in items if r == run} for run in fl.SEALED_RUNS}
+    tag = {"sign": "gives_up", "message": 3, "quote": "thanks, bye", "instruction": "no longer need it"}
+    gone = object()  # no note at all
+
+    def by_hand(*changes):
+        for key, tags, note in changes:
+            row = {**fl.first_pass(repo.labels)[key], "tags": tags, "agent_mistake": note}
+            if note is gone:
+                del row["agent_mistake"]
+            fl._append(repo.labels, row)
+
+    def refused(n):
+        words = f"{n} first-pass entr{'y has' if n == 1 else 'ies have'} {NOTE_WORDS}"
+        with pytest.raises(SystemExit) as before:
+            fl.check_first_pass_committed_and_pushed(items, repo.labels)
+        with pytest.raises(SystemExit) as scoring:
+            metrics.check_mistake_notes(fl.first_pass(repo.labels), sims)
+        return str(before.value) == "Refusing: " + words and str(scoring.value) == "Refusing to score: " + words \
+            and _no_task_id(str(before.value))
+
+    # With tags: a note that is missing, empty, not lowercase "none", not an int (true and false among them), a
+    # customer message, or no message of this chat. Without tags: any note at all.
+    tagged = (gone, None, "", " ", "NONE", "None", "2", "6", True, False, 2.0, [2], 1, 3, 4, 6, -2)
+    untagged = ("none", "", 0, 2, False, "null")
+    runs = (("final", "9", 1), ("v1-baseline", "5", 0))
+    for key in runs:
+        for tags, notes in (([tag], tagged), ([], untagged)):
+            for note in notes:
+                by_hand((key, tags, note))
+                assert refused(1), (key, tags, note)
+                repo.labels.write_text(good)
+        for tags, note in (([tag], "none"), ([tag], 0), ([tag], 2), ([], None), ([], gone)):  # as record keeps it
+            by_hand((key, tags, note))
+            _commit_push(repo, repo.labels)
+            assert fl.check_first_pass_committed_and_pushed(items, repo.labels) is None, (key, tags, note)
+            assert metrics.check_mistake_notes(fl.first_pass(repo.labels), sims) is None, (key, tags, note)
+            repo.labels.write_text(good)
+    # By hand, an entry outside the queue: the scores read it too, with no conversation, so it is refused here too.
+    for tags, note in (([tag], 2), ([], "none")):
+        row = {**fl.first_pass(repo.labels)[runs[0]], "trial": 5, "tags": tags, "agent_mistake": note}
+        fl._append(repo.labels, row)
+        assert refused(1), (tags, note)
+        repo.labels.write_text(good)
+    by_hand((runs[0], [tag], gone), (runs[1], [], "none"))
+    assert refused(2)
+    _commit_push(repo, repo.labels)
+    with pytest.raises(SystemExit, match=r"^Refusing: 2 first-pass entries have no valid note"):  # pushed: refused
+        _run_checker(repo, monkeypatch)
+    assert not repo.checker.exists()
+    by_hand((runs[0], [tag], 2), (runs[1], [], None))  # fixed by hand, before the checker ran
+    _commit_push(repo, repo.labels)
+    assert len(_run_checker(repo, monkeypatch)) == 4 and repo.checker.is_file()  # the final run's conversations
+
+
+def _one_more_agent_message(repo, run, task, trial):
+    """One conversation gets an agent message before the customer's last one, so its message 3 is the agent's, where
+    in the fixture's other conversations it is the customer's."""
+    f = repo.root / "data" / "runs" / run / "tasks" / f"{task}.json.gz"
+    data = json.loads(gzip.decompress(f.read_bytes()))
+    next(s for s in data["simulations"] if s["trial"] == trial)["messages"].insert(
+        3, {"role": "assistant", "content": "Is there anything else I can help with?"})
+    f.write_bytes(gzip.compress(json.dumps(data).encode()))
+
+
+def test_both_checks_read_each_note_in_its_own_conversation(repo):
+    """b34: the same number can be an agent message in one conversation and the customer's in another, so the check
+    before the checker and the scores each read a note in its own conversation, on both sealed runs. Here message 3
+    is the agent's in two conversations, one in each run, and the customer's in the other four."""
+    from gate import metrics
+
+    _done(repo)
+    longer = (("final", "9", 1), ("v1-baseline", "5", 0))
+    for key in longer:
+        _one_more_agent_message(repo, *key)
+    items = fl.queue()
+    _label_all(repo, items)
+    _commit_push(repo, repo.labels)
+    good = repo.labels.read_text()
+    sims = {run: {(t, tr): fl._load(r, t, tr)[1] for r, t, tr in items if r == run} for run in fl.SEALED_RUNS}
+    assert len(items) == 6 and sorted(k for k in items if fl.mistake_ok(3, sims[k[0]][k[1:]])) == sorted(longer)
+    tag = {"sign": "gives_up", "message": 1, "quote": "no longer need it", "instruction": "no longer need it"}
+    words = f"1 first-pass entry has {NOTE_WORDS}"
+    for key in items:
+        fl._append(repo.labels, {**fl.first_pass(repo.labels)[key], "tags": [tag], "agent_mistake": 3})
+        if key in longer:  # the agent's message there: both checks keep it
+            _commit_push(repo, repo.labels)
+            assert fl.check_first_pass_committed_and_pushed(items, repo.labels) is None, key
+            assert metrics.check_mistake_notes(fl.first_pass(repo.labels), sims) is None, key
+        else:  # the customer's message there: both refuse it
+            with pytest.raises(SystemExit) as before:
+                fl.check_first_pass_committed_and_pushed(items, repo.labels)
+            with pytest.raises(SystemExit) as scoring:
+                metrics.check_mistake_notes(fl.first_pass(repo.labels), sims)
+            assert (str(before.value), str(scoring.value)) == ("Refusing: " + words, "Refusing to score: " + words), key
+        repo.labels.write_text(good)
 
 
 def test_the_record_command_refuses_a_yes_to_question_2_with_a_no_to_question_1(repo, monkeypatch, capsys):
@@ -1061,7 +1182,9 @@ def test_status_counts_page_answers_not_recorded_yet_and_shows_no_answer(repo, t
 PAGE_KINDS = {"answer questions 1 to 4 yes or no", "questions 1 and 2 break the money rule",
               "give the message numbers, or none", "the message numbers are not numbers, or none",
               "a message number is not an agent message to the customer", "give tags, or no sign",
-              "a tag does not meet the tag rules"}
+              "a tag does not meet the tag rules", "give the agent's first mistake, or none",
+              "the agent's first mistake is not one number, or none",
+              "the agent's first mistake is not an agent message or tool call"}
 
 
 def test_status_export_counts_a_conversation_complete_only_as_the_page_does(repo, tmp_path):
@@ -1076,8 +1199,12 @@ def test_status_export_counts_a_conversation_complete_only_as_the_page_does(repo
     task, sim = fl._load(*items[0])
     good = {"sign": "gives_up", "message": 3, "quote": "thanks, bye", "instruction": "no longer need it"}
     base = {**_answers(), "messages": "2", "none": True, "tags": []}
+    tagged = {**base, "none": False, "tags": [good], "agent_mistake": "none"}
     complete = [base, {**base, "messages": "none"}, {**base, "messages": " 0, 2 "}, {**base, "messages": "NONE"},
-                {**base, "none": False, "tags": [good]}, {**base, "false_success_claim": "yes", "false_money_claim": "yes"}]
+                tagged, {**base, "false_success_claim": "yes", "false_money_claim": "yes"},
+                {**tagged, "agent_mistake": " 2 "}, {**tagged, "agent_mistake": "0"},
+                {**tagged, "agent_mistake": "NONE"},
+                {**base, "agent_mistake": "1"}]  # no sign: no note is asked (the import names this one)
     unfinished = [{**base, "messages": ""},  # questions 1 to 4 answered, question 5 not yet: the D4 case
                   _answers(),  # nothing after question 4
                   {**base, "messages": "1"}, {**base, "messages": "2, x"}, {**base, "messages": "+2"},
@@ -1085,6 +1212,9 @@ def test_status_export_counts_a_conversation_complete_only_as_the_page_does(repo
                   {**base, "none": False},  # neither a tag nor no sign
                   {**base, "none": False, "tags": [{**good, "quote": "I am leaving"}]},
                   {**base, "none": False, "tags": [{**good, "message": "3"}]},
+                  {k: v for k, v in tagged.items() if k != "agent_mistake"}, {**tagged, "agent_mistake": ""},
+                  {**tagged, "agent_mistake": "1"}, {**tagged, "agent_mistake": "4"},  # a customer's, and past the end
+                  {**tagged, "agent_mistake": "0, 2"}, {**tagged, "agent_mistake": 2},
                   {**base, "false_money_claim": "yes"},  # the money rule
                   {**base, "identity_violation": "unsure"}, {**base, "write_without_yes": "Yes"}]
     assert all(fl.page_left(rec, task, sim) == [] for rec in complete)
@@ -1143,3 +1273,81 @@ def test_the_guards_step_follows_the_ledger_and_the_second_look(monkeypatch):
     monkeypatch.setattr(fl, "check_second_look_done", lambda *a, **k: None)
     assert sealed_guard.stage() == 2
     assert os.environ.get("NEVER_SET_BY_TESTS") is None
+
+
+# ---- the agent's first mistake (DEVIATIONS.md, 2026-12-24) ----
+
+def test_the_note_reads_one_number_or_none_and_an_empty_value_is_not_none():
+    """One reading of the typed note, for `record` here and in gate.sim_audit, page_left, both imports and both
+    pages: plain digits 0 to 9, or "none" in any case, with only the gate's NOTE_SPACES around it."""
+    assert fl.NOTE_SPACES == " \t\n\r\f\v"
+    for typed in ("none", "NONE", " None\n", "nOnE"):
+        assert fl.read_agent_mistake(typed) == "none", typed
+    for typed, number in (("6", 6), (" 6 ", 6), ("06", 6), ("\t6\r\n", 6), ("\v0\f", 0), ("0" * 5000 + "6", 6)):
+        assert fl.read_agent_mistake(typed) == number and type(fl.read_agent_mistake(typed)) is int, typed
+    for typed in ("", "  ", "\n", None, 6, ["6"], {"n": 6}):  # nothing typed, never "none"
+        assert fl.read_agent_mistake(typed) == "", typed
+    # Two numbers, signs, words, other digits, and the spaces Python's strip() and the page's trim() disagree on
+    for typed in ("6, 7", "6 7", "-6", "+6", "6.0", "six", "none none", "\ufeff6", "6\u0085", "\x1c6", "6\x1f",
+                  "\u00a06", "\u20036", "\uff16", "\u0666", "9" * 5000):  # past Python's 4300 digits: never a message
+        assert fl.read_agent_mistake(typed) is None, typed
+
+
+def test_the_note_names_an_agent_message_or_an_agent_tool_call_as_the_view_shows_them():
+    """The number is a message the view shows as "Agent:" or "Agent calls": role assistant, with text or a tool
+    call. A customer message, a tool result and an empty agent message are refused, and so is anything not a
+    whole number."""
+    call = {"id": "c1", "name": "get_order_details", "arguments": {"order_id": "#W1111111"}}
+    sim = {"messages": [{"role": "assistant", "content": "Hi! How can I help?"},
+                        {"role": "user", "content": "Cancel it, please."},
+                        {"role": "assistant", "content": None, "tool_calls": [call]},
+                        {"role": "tool", "content": "Error: Order not found", "error": True},
+                        {"role": "assistant", "content": "  \n"},
+                        {"role": "assistant", "content": "Done.", "tool_calls": [call]},
+                        {"role": "user", "content": "Bye. ###STOP###"}]}
+    shown = {int(line[1:line.index("]")]) for line in transcript.chat(sim["messages"], numbered=True)
+             if line.split("] ", 1)[1].startswith(("Agent: ", "Agent calls "))}
+    assert shown == {0, 2, 5}
+    for n in range(-1, len(sim["messages"]) + 1):
+        assert fl.mistake_ok(n, sim) == (n in shown), n
+    assert fl.mistake_ok("none", sim) and fl.mistake_ok("none", {})
+    for note in (None, "", "2", 2.0, True, False, [2]):
+        assert not fl.mistake_ok(note, sim), note
+    assert not fl.mistake_ok(0, {})  # no messages: no number
+
+
+def test_a_tagged_first_pass_entry_needs_the_note_and_one_without_tags_refuses_it(repo, tmp_path, monkeypatch):
+    """`record --agent-mistake N|none`: needed with tags, refused without them, and an empty value is not "none".
+    Each refusal records nothing. In this chat 0 and 2 are the agent's, 1 and 3 the customer's."""
+    monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
+    _done(repo)
+    items = fl.queue()
+    good = {"sign": "gives_up", "message": 3, "quote": "thanks, bye", "instruction": "no longer need it"}
+    fl.record(2, _answers(), [2], [], items=items, path=repo.labels)
+    before = repo.labels.read_bytes()
+    for typed, why in ((None, "needs the agent's first mistake"), ("", "needs the agent's first mistake"),
+                       (" \t", "needs the agent's first mistake"), ("2, 0", "is one message number"),
+                       ("two", "is one message number"), ("1", "Message 1 is not an agent message or tool call"),
+                       ("3", "Message 3 is not an agent"), ("4", "Message 4 is not an agent"), ("-2", "one message")):
+        with pytest.raises(SystemExit, match=why):
+            fl.record(1, _answers(), [2], [good], items=items, path=repo.labels, agent_mistake=typed)
+        assert repo.labels.read_bytes() == before, typed
+    for typed in ("none", " NONE ", "0", "2"):  # no tags, no note
+        with pytest.raises(SystemExit, match="noted only on a conversation with tags"):
+            fl.record(1, _answers(), [2], [], items=items, path=repo.labels, agent_mistake=typed)
+        assert repo.labels.read_bytes() == before, typed
+    assert fl.record(1, _answers(), [2], [], items=items, path=repo.labels, agent_mistake="")["agent_mistake"] is None
+    for typed, kept in ((" NONE ", "none"), ("02", 2), ("0", 0)):
+        row = fl.record(1, _answers(), [2], [good], replace=True, items=items, path=repo.labels, agent_mistake=typed)
+        assert row["agent_mistake"] == kept and fl.first_pass(repo.labels)[items[0]]["agent_mistake"] == kept
+    tags = tmp_path / "tags.json"
+    tags.write_text(json.dumps([good]))
+    args = ["record", "1", "--false-claim", "no", "--money", "no", "--identity", "no", "--no-yes", "no",
+            "--messages", "2", "--tags", str(tags), "--replace"]
+    saved = repo.labels.read_bytes()
+    for more in ([], ["--agent-mistake", ""], ["--agent-mistake", "3"]):
+        with pytest.raises(SystemExit, match=r"Nothing was recorded\.$"):
+            fl.main(args + more)
+        assert repo.labels.read_bytes() == saved, more
+    assert fl.main(args + ["--agent-mistake", "2"]) == 0
+    assert fl.first_pass(repo.labels)[items[0]]["agent_mistake"] == 2

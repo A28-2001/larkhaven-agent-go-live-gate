@@ -13,8 +13,9 @@ from the task only what the view needs. The page data is built from that copy al
 view built from the copy is not that view.
 
 meta.json holds the five questions (the rubric-final block of docs/labeling.md, split into its questions word for
-word), the policy, the two tagging sections of docs/simulator_tagging.md, and the fingerprints of the rubric and
-the tagging rules. Nothing is written if the data names a run, holds a persona or shows a score (blind_guard.py).
+word), the policy, the three tagging sections of docs/simulator_tagging.md (RULE_SECTIONS), and the fingerprints
+of the rubric and the tagging rules. Nothing is written if the data names a run, holds a persona or shows a score
+(blind_guard.py).
 """
 
 from __future__ import annotations
@@ -43,7 +44,9 @@ SIGN_NAMES = {"contradicts": "Contradicts its task", "gives_up": "Gives up early
 KINDS = (("Customer: ", "customer"), ("Agent calls ", "call"), ("Agent: ", "agent"),
          ("Tool result (error): ", "error"), ("Tool result: ", "result"))
 LINE = re.compile(r"^\[(\d+)\] (.*)$", re.S)
-RULE_SECTIONS = ("The three signs", "What is not a tag")
+# The sections of docs/simulator_tagging.md the "Tag rules" sheet shows, in the page's order (DEVIATIONS.md,
+# 2026-12-24: the agent's first mistake too).
+RULE_SECTIONS = ("The three signs", "The agent's first mistake", "What is not a tag")
 
 
 def blind_copy(task: dict[str, Any], sim: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -90,7 +93,8 @@ def chat_items(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def rules_text() -> str:
-    """The parts of docs/simulator_tagging.md the tagger needs while reading: the signs and what is not a tag."""
+    """The parts of docs/simulator_tagging.md the tagger needs while reading: the signs, the agent's first mistake
+    and what is not a tag."""
     keep = []
     for part in re.split(r"(?m)^## ", sim_audit.RULES_DOC.read_text())[1:]:
         if part.split("\n", 1)[0].strip() in RULE_SECTIONS:

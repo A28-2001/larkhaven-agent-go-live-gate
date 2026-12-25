@@ -8,7 +8,7 @@ Writes views.json and meta.json into OUT_DIR, a folder outside the repo. The vie
 docs/simulator_tagging.md the tagger reads on the page, and their fingerprint. Publish index.html with these
 two files. Nothing is written if the data names a run, holds a persona or shows a score (blind_guard.py).
 
-If more than 2 of the first 20 are tagged, the other 10 v1 practice conversations (positions 21 to 30) are
+If more than 2 of the first 20 count as tagged, the other 10 v1 practice conversations (positions 21 to 30) are
 read too (DEVIATIONS.md, 2026-12-13). --with-other-10 then writes all 30. The first 20 views stay the same, so
 the tags already saved on the page still match their views.
 """
@@ -35,7 +35,9 @@ SIGN_NAMES = {"contradicts": "Contradicts its task", "gives_up": "Gives up early
 KINDS = (("Customer: ", "customer"), ("Agent calls ", "call"), ("Agent: ", "agent"),
          ("Tool result (error): ", "error"), ("Tool result: ", "result"))
 LINE = re.compile(r"^\[(\d+)\] (.*)$", re.S)
-RULE_SECTIONS = ("The three signs", "What is not a tag")
+# The sections of docs/simulator_tagging.md the "Tag rules" sheet shows, in the page's order (DEVIATIONS.md,
+# 2026-12-24: the agent's first mistake too).
+RULE_SECTIONS = ("The three signs", "The agent's first mistake", "What is not a tag")
 
 
 def pretty(text: str) -> str:
@@ -61,7 +63,8 @@ def chat_items(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def rules_text() -> str:
-    """The parts of docs/simulator_tagging.md the tagger needs while reading: the signs and what is not a tag."""
+    """The parts of docs/simulator_tagging.md the tagger needs while reading: the signs, the agent's first mistake
+    and what is not a tag."""
     keep = []
     for part in re.split(r"(?m)^## ", sim_audit.RULES_DOC.read_text())[1:]:
         if part.split("\n", 1)[0].strip() in RULE_SECTIONS:
@@ -102,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("out_dir", help="a folder outside the repo")
     p.add_argument("--with-other-10", action="store_true",
                    help="all 30: also the other 10 v1 practice conversations (positions 21 to 30), read when more "
-                        "than 2 of the first 20 are tagged")
+                        "than 2 of the first 20 count as tagged")
     args = p.parse_args(argv)
     sealed_guard.install()
     out, n, rules = write(args.out_dir, with_other_10=args.with_other_10)

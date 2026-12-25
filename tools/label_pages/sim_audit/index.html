@@ -26,6 +26,7 @@
     --cust: #18213a; --agent: #1c2126; --call: #2a2416; --err: #3a1d1b;
     --ok: #6cc28f; --warn: #eaa64d; --bad: #f08a80; color-scheme: dark;
   }
+  [hidden] { display: none !important; }
   body { background: var(--bg); color: var(--ink); font: 15px/1.5 var(--text); }
   body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--panel); }
   .wrap { padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
@@ -35,7 +36,7 @@
   .progress { color: var(--muted); font-variant-numeric: tabular-nums; }
   .spacer { flex: 1; }
   button { font: inherit; color: inherit; cursor: pointer; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); padding: 6px 12px; }
-  button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
   button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
   .strip { display: flex; flex-wrap: wrap; gap: 6px; padding-block: 0 10px; max-width: 1180px; margin: 0 auto; }
@@ -66,7 +67,7 @@
   .tag { border: 1px solid var(--line); border-radius: 10px; padding: 10px; display: grid; gap: 8px; }
   .tag.bad { border-color: var(--warn); }
   label { font-size: 13px; color: var(--muted); display: grid; gap: 4px; }
-  select, textarea { font: 14px/1.4 var(--text); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; width: 100%; box-sizing: border-box; }
+  select, textarea, input[type="text"] { font: 14px/1.4 var(--text); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; width: 100%; box-sizing: border-box; }
   textarea { resize: vertical; min-height: 64px; }
   .check { font-size: 13px; }
   .check.ok { color: var(--ok); } .check.no { color: var(--warn); }
@@ -107,13 +108,17 @@
     <aside>
       <section>
         <h2>Your tags</h2>
-        <p class="save" style="margin:0 0 10px">Tag a sign only with the customer's message number, a quote of it, and the instruction it breaks. An ending the agent caused is not a tag.</p>
+        <p class="save" style="margin:0 0 10px">Tag a sign only with the customer's message number, a quote of it, and the instruction it breaks. Tag it even after an agent mistake. Then note the agent's first mistake.</p>
         <div class="choices">
           <button type="button" id="noneBtn" aria-pressed="false">No sign</button>
           <button type="button" id="addBtn">Add a tag</button>
         </div>
         <div id="confirm" aria-live="polite"></div>
         <div id="tags" style="display:grid; gap:10px; margin-top:10px"></div>
+        <div id="mistakeField" style="margin-top:10px" hidden>
+          <label>The agent's first mistake: its message number, or none<input type="text" id="mistake" maxlength="40" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          <span class="check" id="mistakeCheck"></span>
+        </div>
         <p class="save" id="saveState" style="margin:10px 0 0"></p>
       </section>
       <div class="row">
@@ -171,19 +176,44 @@
     return "";
   }
   const hasContent = (t) => Boolean(t.sign || Number.isInteger(t.message) || norm(t.quote) || norm(t.instruction));
+  // The agent's first mistake (DEVIATIONS.md, 2026-12-24), noted once a conversation has a tag, read as the gate
+  // reads it (gate.final_labels.read_agent_mistake) and as the final page reads it: plain digits 0 to 9 for a
+  // number, or "none" in any case, with only the gate's NOTE_SPACES around it. null: nothing typed, never "none";
+  // undefined: neither, such as two numbers. The number is an agent message or an agent tool call.
+  const NOTE_SPACES = " \t\n\r\f\v";
+  function readMistake(text) {
+    const s = typeof text === "string" ? text : "";
+    let a = 0, b = s.length;
+    while (a < b && NOTE_SPACES.includes(s[a])) a++;
+    while (b > a && NOTE_SPACES.includes(s[b - 1])) b--;
+    const v = s.slice(a, b).toLowerCase();
+    if (!v) return null;
+    if (v === "none") return "none";
+    return /^[0-9]+$/.test(v) ? Number(v) : undefined;
+  }
+  const agentSteps = (item) => new Set(item.chat.filter((c) => c.k === "agent" || c.k === "call").map((c) => c.n));
+  function mistakeProblem(item, text) {
+    const v = readMistake(text);
+    if (v === null) return "Give the agent's first mistake, or none.";
+    if (v === undefined) return "The agent's first mistake is one message number, or none.";
+    return v === "none" || agentSteps(item).has(v) ? "" : `Message ${v} is not an agent message or tool call.`;
+  }
+  // No tags, no note: the note goes once "No sign" is pressed or the last tag is gone.
+  const dropNote = (d) => { if (d.none || !d.tags.length) d.agent_mistake = ""; };
   function stateOf(item) {
     const d = S.drafts[docId(item)] || S.answers[docId(item)];
     if (!d) return "open";
     if (d.none) return "none";
     const tags = d.tags || [];
     if (!tags.length) return "open";
-    return tags.every((t) => !tagProblem(item, t)) ? "tagged" : "half";
+    return tags.every((t) => !tagProblem(item, t)) && !mistakeProblem(item, d.agent_mistake) ? "tagged" : "half";
   }
   function draftOf(item) {
     const id = docId(item);
     if (!S.drafts[id]) {
       const a = S.answers[id] || {};
-      S.drafts[id] = { none: a.none === true, tags: Array.isArray(a.tags) ? a.tags.map((t) => ({ sign: t.sign || "", message: Number.isInteger(t.message) ? t.message : null, quote: t.quote || "", instruction: t.instruction || "" })) : [] };
+      S.drafts[id] = { none: a.none === true, tags: Array.isArray(a.tags) ? a.tags.map((t) => ({ sign: t.sign || "", message: Number.isInteger(t.message) ? t.message : null, quote: t.quote || "", instruction: t.instruction || "" })) : [],
+                       agent_mistake: typeof a.agent_mistake === "string" ? a.agent_mistake : "" };
     }
     return S.drafts[id];
   }
@@ -239,6 +269,15 @@
         ${foot}
       </div>`;
     }).join("");
+    const field = $("mistakeField"), note = $("mistake");  // shown once the conversation has a tag
+    field.hidden = d.none || !d.tags.length; note.disabled = off();
+    if (note.value !== d.agent_mistake) note.value = d.agent_mistake;
+    renderMistakeCheck();
+  }
+  function renderMistakeCheck() {
+    const item = S.items[S.idx], d = draftOf(item), el = $("mistakeCheck"), problem = mistakeProblem(item, d.agent_mistake);
+    el.className = "check " + (problem ? "no" : "ok");
+    el.textContent = problem || "Complete.";
   }
   function askFirst(item, ask) {  // show the question and put the focus on "Keep", the safe answer
     S.confirm = { pos: item.pos, ...ask }; renderTags();
@@ -264,6 +303,7 @@
     const d = draftOf(item);
     const body = { pos: item.pos, view: item.view, rules: S.meta.rules_version, none: d.none,
                    tags: d.tags.map((t) => ({ sign: t.sign, message: t.message, quote: t.quote.slice(0, 600), instruction: t.instruction.slice(0, 600) })),
+                   agent_mistake: d.none || !d.tags.length ? "" : d.agent_mistake,  // the field takes 40 characters
                    saved: new Date().toISOString() };
     try { await S.db.doc("audit/" + id).set(body); S.savedAt[id] = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); }
     catch (e) { S.errors[id] = (e && e.code) || "error"; }
@@ -295,7 +335,7 @@
     if (b.dataset.confirm) {
       if (b.dataset.confirm === "yes" && ask) {
         if (ask.kind === "none") { d.none = true; d.tags = []; } else d.tags.splice(ask.k, 1);
-        renderTags(); renderStrip(); save(item); $(ask.kind === "none" ? "noneBtn" : "addBtn").focus(); return;
+        dropNote(d); renderTags(); renderStrip(); save(item); $(ask.kind === "none" ? "noneBtn" : "addBtn").focus(); return;
       }
       renderTags();  // kept: the focus goes back to the button that asked
       const back = ask && ask.kind === "remove" ? document.querySelector(`[data-remove="${ask.k}"]`) : $("noneBtn");
@@ -304,13 +344,13 @@
     }
     if (b.id === "noneBtn") {
       if (!d.none && d.tags.some(hasContent)) { askFirst(item, { kind: "none" }); return; }
-      d.none = !d.none; if (d.none) d.tags = []; renderTags(); renderStrip(); save(item); return;
+      d.none = !d.none; if (d.none) d.tags = []; dropNote(d); renderTags(); renderStrip(); save(item); return;
     }
     if (b.id === "addBtn") { d.none = false; d.tags.push({ sign: "", message: null, quote: "", instruction: "" }); renderTags(); renderStrip(); return; }
     if (b.dataset.remove !== undefined) {
       const k = Number(b.dataset.remove);
       if (hasContent(d.tags[k])) { askFirst(item, { kind: "remove", k }); return; }
-      d.tags.splice(k, 1); renderTags(); renderStrip(); save(item); return;
+      d.tags.splice(k, 1); dropNote(d); renderTags(); renderStrip(); save(item); return;
     }
     if (b.dataset.sign) { d.tags[Number(b.dataset.tag)].sign = b.dataset.sign; renderTags(); renderStrip(); save(item); return; }
     if (ask) renderTags();
@@ -328,7 +368,9 @@
   });
   document.addEventListener("input", (ev) => {
     const el = ev.target, item = S.items[S.idx];
-    if (!item || off() || el.tagName !== "TEXTAREA" || el.dataset.tag === undefined) return;
+    if (!item || off()) return;
+    if (el.id === "mistake") { draftOf(item).agent_mistake = el.value; renderMistakeCheck(); renderStrip(); saveSoon(item); return; }
+    if (el.tagName !== "TEXTAREA" || el.dataset.tag === undefined) return;
     const t = draftOf(item).tags[Number(el.dataset.tag)];
     t[el.dataset.field] = el.value;
     const card = el.closest(".tag"), problem = tagProblem(item, t), check = card.querySelector(".check");

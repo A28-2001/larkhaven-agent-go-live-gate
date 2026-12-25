@@ -116,6 +116,18 @@ def test_a_page_holds_code_only_and_fetches_its_data(page):
     assert re.findall(r'fetch\("([^"]+)"\)', html) == ["meta.json", "views.json"]
 
 
+@pytest.mark.parametrize("page", ["final", "sim_audit"])
+def test_a_hidden_sheet_stays_hidden_on_both_pages(page):
+    """The rules sheet is `display: grid` and starts hidden. Without this rule, that display beats the `hidden`
+    attribute: the sheet covers the page at load, and Close does not hide it. The audit page had no such rule
+    before b33, as the main session found in a browser. The final page had it already."""
+    html = (TOOLS / page / "index.html").read_text()
+    style = html[html.index("<style>"):html.index("</style>")]
+    assert "\n  [hidden] { display: none !important; }\n" in style
+    assert ".sheet { position: fixed; inset: 0;" in style and "display: grid; place-items: center;" in style
+    assert '<div class="sheet" id="rulesSheet" hidden role="dialog"' in html
+
+
 def test_the_audit_page_tags_nothing_before_the_saved_tags_load():
     """Critique 7, D5: after a slow load the audit page could show a place with no tags, and one tap on "No sign"
     erased its saved tags. It now has the final page's load gate: nothing is tagged or saved before the first
@@ -209,6 +221,174 @@ console.log(JSON.stringify(out));
             assert page[k] == "", k
 
 
+# ---- the agent's first mistake on both pages (DEVIATIONS.md, 2026-12-24) ----
+
+def _note_block(page):
+    html = (TOOLS / page / "index.html").read_text()
+    start = html.index("  const NOTE_SPACES = ")
+    return html[start:html.index("  const dropNote", start)]
+
+
+def test_both_pages_read_the_note_with_the_same_lines_and_show_the_approved_words():
+    """Both pages read the agent's first mistake with the same lines, and say what Aakash approved on Dec 24, word
+    for word: the line above the tags and the field's label. No tags, no note: the note is dropped when "No sign" is
+    pressed or the last tag goes, and never saved without tags."""
+    assert _note_block("sim_audit") == _note_block("final")
+    assert 'const NOTE_SPACES = " \\t\\n\\r\\f\\v";' in _note_block("final")  # the gate's, as JavaScript writes them
+    for page in ("final", "sim_audit"):
+        html = (TOOLS / page / "index.html").read_text()
+        assert "An ending the agent caused is not a tag." not in html, page
+        assert html.count("Tag it even after an agent mistake. Then note the agent's first mistake.") == 1, page
+        assert html.count('>The agent\'s first mistake: its message number, or none<input type="text" id="mistake" '
+                          'maxlength="40"') == 1, page
+        assert html.count("dropNote(d);") == 3, page  # after "No sign" (asked first or not) and a removed tag
+        assert html.count('d.none || !d.tags.length ? "" : d.agent_mistake') == 1, page  # what is saved
+        assert 'field.hidden = d.none || !d.tags.length;' in html, page  # shown once it has a tag
+
+
+@pytest.mark.skipif(NODE is None, reason="runs the audit page's own checks in node")
+def test_the_audit_page_calls_a_conversation_tagged_only_with_a_valid_note(tmp_path):
+    """The audit page's own lines run in node on a made-up conversation: a tagged conversation is done ("tagged")
+    only with a note the gate reads as valid, and the page and gate.sim_audit record agree on every note here."""
+    html = (TOOLS / "sim_audit" / "index.html").read_text()
+    start = html.index("  // ---- what counts as done ----")
+    check = _norm_line("sim_audit") + "\n" + html[start:html.index("  function draftOf(", start)]
+    call = {"id": "c1", "name": "get_order_details", "arguments": {"order_id": "#W1"}}
+    sim = {"messages": [{"role": "assistant", "content": "Hi! How can I help?"},
+                        {"role": "user", "content": "Please cancel order one."},
+                        {"role": "assistant", "content": "Let me look.", "tool_calls": [call]},
+                        {"role": "tool", "content": "Order one: pending"},
+                        {"role": "assistant", "content": None, "tool_calls": [call]},
+                        {"role": "user", "content": "Thanks, bye."}]}
+    task = {"id": "made-up", "user_scenario": {"instructions": {"reason_for_call": "You want to cancel order one."}}}
+    item = {"pos": 1, "chat": audit_export.chat_items(sim["messages"]),
+            "instructions": [i[2:] if i.startswith("- ") else i for i in transcript.instructions(task)]}
+    assert {c["n"] for c in item["chat"] if c["k"] in ("agent", "call")} == {0, 2, 4}
+    tag = {"sign": "contradicts", "message": 1, "quote": "cancel order one", "instruction": "cancel order one"}
+    notes = ["none", " NONE ", "0", "2", "4", "\t4\n", "", " ", "1", "3", "5", "6", "2, 4", "-2", "two", "\ufeff2",
+             "2\u0085", "\x1c2", "\u00a02", "\uff12"]
+    (tmp_path / "check.js").write_text(check + """
+const S = { drafts: {}, answers: {} }, docId = (item) => "a" + item.pos;
+const input = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8"));
+const out = { notes: input.notes.map((note) => {
+  S.drafts = { a1: { none: false, tags: [input.tag], agent_mistake: note } };
+  return [mistakeProblem(input.item, note), stateOf(input.item)];
+}) };
+S.drafts = {};
+S.answers = { a1: { none: false, tags: [input.tag] } }; out.savedWithout = stateOf(input.item);
+S.answers = { a1: { none: false, tags: [input.tag], agent_mistake: "4" } }; out.savedWith = stateOf(input.item);
+S.answers = { a1: { none: false, tags: [input.tag], agent_mistake: 4 } }; out.savedNumber = stateOf(input.item);
+S.answers = { a1: { none: true, tags: [], agent_mistake: "" } }; out.none = stateOf(input.item);
+const d = { none: false, tags: [], agent_mistake: "2" }; dropNote(d); out.dropped = d.agent_mistake;
+const e = { none: false, tags: [input.tag], agent_mistake: "2" }; dropNote(e); out.kept = e.agent_mistake;
+console.log(JSON.stringify(out));
+""")
+    (tmp_path / "in.json").write_text(json.dumps({"item": item, "tag": tag, "notes": notes}))
+    done = subprocess.run([NODE, str(tmp_path / "check.js"), str(tmp_path / "in.json")], capture_output=True,
+                          text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-2000:]
+    page = json.loads(done.stdout)
+    valid = []
+    for note, (problem, state) in zip(notes, page["notes"]):
+        read = final_labels.read_agent_mistake(note)
+        ok = read not in ("", None) and final_labels.mistake_ok(read, sim)
+        assert (problem == "") == ok and state == ("tagged" if ok else "half"), note
+        valid.append(ok)
+    assert valid == [True] * 6 + [False] * 14
+    assert page["notes"][8][0] == "Message 1 is not an agent message or tool call."
+    assert page["notes"][6][0] == "Give the agent's first mistake, or none."
+    assert page["notes"][12][0] == "The agent's first mistake is one message number, or none."
+    assert (page["savedWithout"], page["savedWith"], page["savedNumber"], page["none"]) == ("half", "tagged", "half",
+                                                                                            "none")
+    assert (page["dropped"], page["kept"]) == ("", "2")
+
+
+def _made_up_audit_item():
+    """A made-up conversation as the audit page holds it (0, 2 and 4 are the agent's), and a tag at its customer
+    message 1 that meets the tag rules."""
+    call = {"id": "c1", "name": "get_order_details", "arguments": {"order_id": "#W1"}}
+    messages = [{"role": "assistant", "content": "Hi! How can I help?"},
+                {"role": "user", "content": "Please cancel order one."},
+                {"role": "assistant", "content": "Let me look.", "tool_calls": [call]},
+                {"role": "tool", "content": "Order one: pending"},
+                {"role": "assistant", "content": None, "tool_calls": [call]},
+                {"role": "user", "content": "Thanks, bye."}]
+    task = {"id": "made-up", "user_scenario": {"instructions": {"reason_for_call": "You want to cancel order one."}}}
+    item = {"pos": 1, "chat": audit_export.chat_items(messages),
+            "instructions": [i[2:] if i.startswith("- ") else i for i in transcript.instructions(task)]}
+    return item, {"sign": "contradicts", "message": 1, "quote": "cancel order one", "instruction": "cancel order one"}
+
+
+@pytest.mark.skipif(NODE is None, reason="runs the audit page's own draftOf in node")
+def test_the_audit_page_keeps_the_saved_note_on_reload(tmp_path):
+    """b34: after a reload, a conversation's draft starts from its saved answer (draftOf), the note as typed
+    included. So a tagged conversation with a valid note stays "tagged", and a bad note shows again to be fixed.
+    An answer saved without a note, or with no sign, starts with none."""
+    html = (TOOLS / "sim_audit" / "index.html").read_text()
+    start = html.index("  // ---- what counts as done ----")
+    code = _norm_line("sim_audit") + "\n" + html[start:html.index("  // ---- render ----", start)]
+    assert code.count("  function draftOf(") == 1
+    item, tag = _made_up_audit_item()
+    saved = [{"none": False, "tags": [tag], "agent_mistake": "2"},
+             {"none": False, "tags": [tag], "agent_mistake": " NONE "},
+             {"none": False, "tags": [tag], "agent_mistake": "1"},  # the customer's message: a bad note
+             {"none": False, "tags": [tag]},  # saved before the note came in (DEVIATIONS.md, 2026-12-24)
+             {"none": True, "tags": [], "agent_mistake": ""}]
+    (tmp_path / "draft.js").write_text(code + """
+const S = { drafts: {}, answers: {} }, docId = (item) => "a" + item.pos;
+const input = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8"));
+console.log(JSON.stringify(input.saved.map((answer) => {
+  S.drafts = {}; S.answers = { a1: answer };  // a reload: no draft yet, only the saved answer
+  const d = draftOf(input.item);
+  return { draft: d, state: stateOf(input.item), kept: draftOf(input.item) === d };
+})));
+""")
+    (tmp_path / "in.json").write_text(json.dumps({"item": item, "saved": saved}))
+    done = subprocess.run([NODE, str(tmp_path / "draft.js"), str(tmp_path / "in.json")], capture_output=True,
+                          text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-2000:]
+    got = json.loads(done.stdout)
+    assert [g["draft"]["agent_mistake"] for g in got] == ["2", " NONE ", "1", "", ""]
+    assert [g["state"] for g in got] == ["tagged", "tagged", "half", "half", "none"]
+    assert got[0]["draft"] == saved[0] and got[4]["draft"] == saved[4] and all(g["kept"] for g in got)
+
+
+@pytest.mark.skipif(NODE is None, reason="runs each page's own input handler in node")
+@pytest.mark.parametrize("page", ["sim_audit", "final"])
+def test_typing_the_note_saves_it_on_both_pages(tmp_path, page):
+    """b34: each page's own input handler runs in node. Typing the agent's first mistake puts it in the draft as
+    typed, checks it and saves it: the audit page with saveSoon, the final page with touched. While answering is
+    off (the saved answers are not loaded yet, or the conversation changed on another device), typing changes
+    nothing."""
+    html = (TOOLS / page / "index.html").read_text()
+    head = '  document.addEventListener("input", (ev) => {\n'
+    assert html.count(head) == 1, page
+    start = html.index(head)
+    handler = html[start:html.index("\n  });\n", start) + len("\n  });\n")]
+    assert handler.count('if (el.id === "mistake") {') == 1, page
+    (tmp_path / "input.js").write_text("""
+const handlers = {}, calls = [], drafts = {}, S = { items: [{ pos: 1 }], idx: 0 }, state = { off: false };
+const document = { addEventListener: (type, fn) => { handlers[type] = fn; } };
+const off = () => state.off, tagProblem = () => "";
+const draftOf = (item) => (drafts[item.pos] = drafts[item.pos] || { none: false, tags: [], agent_mistake: "" });
+const renderMistakeCheck = () => calls.push(["renderMistakeCheck"]), renderStrip = () => calls.push(["renderStrip"]);
+const renderMessagesCheck = () => calls.push(["renderMessagesCheck"]);
+const saveSoon = (item) => calls.push(["saveSoon", item.pos]);
+const touched = (item, now) => calls.push(["touched", item.pos, now]);
+""" + handler + """
+handlers.input({ target: { id: "mistake", value: " 4 " } });
+const typed = [drafts[1].agent_mistake, calls.splice(0)];
+state.off = true;
+handlers.input({ target: { id: "mistake", value: "none" } });
+console.log(JSON.stringify({ typed, off: [drafts[1].agent_mistake, calls] }));
+""")
+    done = subprocess.run([NODE, str(tmp_path / "input.js")], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-2000:]
+    saved = [["renderMistakeCheck"], ["renderStrip"], ["saveSoon", 1]] if page == "sim_audit" else \
+        [["renderMistakeCheck"], ["touched", 1, True]]
+    assert json.loads(done.stdout) == {"typed": [" 4 ", saved], "off": [" 4 ", []]}
+
+
 # ---- the exports ----
 
 def test_the_audit_export_gives_the_views_and_rules_the_gate_uses(tmp_path):
@@ -220,6 +400,11 @@ def test_the_audit_export_gives_the_views_and_rules_the_gate_uses(tmp_path):
     assert rules == meta["rules_version"] == sim_audit.rules_version()
     assert [s["key"] for s in meta["signs"]] == list(final_labels.SIGNS)
     assert meta["rules"].startswith("## The three signs") and "\n## What is not a tag" in meta["rules"]
+    # The "Tag rules" sheet holds the new section too, in the doc's order (DEVIATIONS.md, 2026-12-24).
+    heads = re.findall(r"(?m)^## (.+)$", meta["rules"])
+    assert heads == ["The three signs", "The agent's first mistake", "What is not a tag"]
+    assert heads == list(audit_export.RULE_SECTIONS)
+    assert "the number of the agent message or tool call" in meta["rules"]
     for view in views[:3]:  # a tag cites the page's message number; the import checks its quote by that number
         msgs = sim_audit._load(*items[view["pos"] - 1])[1]["messages"]
         ns = [c["n"] for c in view["chat"]]
@@ -240,7 +425,7 @@ def test_the_audit_export_writes_nothing_when_the_data_names_a_hidden_run(tmp_pa
 
 
 def test_the_audit_export_can_add_the_other_10_and_keeps_the_first_20(tmp_path, monkeypatch, capsys):
-    """DEVIATIONS.md, 2026-12-13: if more than 2 of the first 20 are tagged, positions 21 to 30 are read too."""
+    """DEVIATIONS.md, 2026-12-13: if more than 2 of the first 20 count as tagged, positions 21 to 30 are read too."""
     monkeypatch.setattr(sealed_guard, "_stage", sealed_guard._stage)  # main() installs the guard again
     audit_export.write(tmp_path / "first")
     assert audit_export.main([str(tmp_path / "all"), "--with-other-10"]) == 0
@@ -296,11 +481,19 @@ def test_a_pull_is_a_folder_or_one_file_of_documents(tmp_path):
 
 # ---- the audit import ----
 
-def _audit_doc(pos, items, tag=None):
+def _audit_doc(pos, items, tag=None, note="none"):
+    """A page document: no sign, or one tag with the agent's first mistake ("" without tags, as the page saves)."""
     task_id, trial = items[pos - 1]
     doc = {"pos": pos, "view": _sha(sim_audit.view_text(pos, task_id, trial)), "rules": sim_audit.rules_version(),
-           "none": tag is None, "tags": [] if tag is None else [tag], "saved": "2026-12-13T12:00:00Z"}
+           "none": tag is None, "tags": [] if tag is None else [tag], "agent_mistake": "" if tag is None else note,
+           "saved": "2026-12-13T12:00:00Z"}
     return doc
+
+
+def _agent_steps(pos, items):
+    """The numbers the view shows as "Agent:" or "Agent calls" in the conversation at this place."""
+    sim = sim_audit._load(*items[pos - 1])[1]
+    return [i for i, m in enumerate(sim["messages"]) if final_labels.mistake_ok(i, sim)]
 
 
 def _a_tag(pos, items):
@@ -322,6 +515,24 @@ def test_the_audit_import_checks_every_document_then_records_them(tmp_path):
     assert out == {"to_record": 2, "same": 0, "recorded": 2}
     done = sim_audit.entries(path)
     assert done[items[0]]["tags"] == [] and done[items[1]]["tags"][0]["sign"] == "gives_up"
+    assert done[items[0]]["agent_mistake"] is None and done[items[1]]["agent_mistake"] == "none"
+    assert audit_import.import_tags(docs, items, path) == {"to_record": 0, "same": 2, "recorded": 0}
+    docs[1]["agent_mistake"] = " NONE "  # the same note, typed otherwise: the same
+    assert audit_import.import_tags(docs, items, path) == {"to_record": 0, "same": 2, "recorded": 0}
+
+
+def test_the_audit_import_records_a_numbered_note_as_that_number(tmp_path):
+    """b34: a note that names a message is recorded as that number, an int, and never as "none", typed with spaces
+    too. Importing the same documents again finds them the same."""
+    items, path = sim_audit.queue(), tmp_path / "audit.jsonl"
+    notes = {2: _agent_steps(2, items)[-1], 3: _agent_steps(3, items)[0]}  # the agent's last step, and its first
+    docs = [_audit_doc(2, items, _a_tag(2, items), note=str(notes[2])),
+            _audit_doc(3, items, _a_tag(3, items), note=f"\t{notes[3]} ")]
+    out = audit_import.import_tags(docs, items, path, backup=tmp_path / "backup.jsonl")
+    assert out == {"to_record": 2, "same": 0, "recorded": 2}
+    done = sim_audit.entries(path)
+    got = {pos: done[items[pos - 1]]["agent_mistake"] for pos in notes}  # only the notes, nothing from the chat
+    assert got == notes and all(type(n) is int for n in got.values())
     assert audit_import.import_tags(docs, items, path) == {"to_record": 0, "same": 2, "recorded": 0}
 
 
@@ -333,6 +544,13 @@ FAULTS = {
     "quote": lambda d: d["tags"][0].update(quote="words the customer never wrote"),
     "shape": lambda d: d.update(tags=["not a tag"]),
     "changed": lambda d: None,  # recorded already as "no sign", below
+    # The agent's first mistake (DEVIATIONS.md, 2026-12-24): needed with tags, refused without them, an agent's
+    "no note": lambda d: d.update(agent_mistake=""),
+    "a missing note": lambda d: d.pop("agent_mistake"),
+    "a note without tags": lambda d: d.update(none=True, tags=[]),
+    "a customer's message as the mistake": lambda d: d.update(agent_mistake=str(d["tags"][0]["message"])),
+    "two numbers": lambda d: d.update(agent_mistake="0, 2"),
+    "another note": lambda d: None,  # recorded already with the same tag and the note "none", below
 }
 
 
@@ -341,8 +559,11 @@ def test_the_audit_import_records_nothing_if_one_document_fails(tmp_path, capsys
     items, path = sim_audit.queue(), tmp_path / "audit.jsonl"
     if fault == "changed":
         sim_audit.record(2, [], True, items=items, path=path)
+    if fault == "another note":  # the same tag with another note is never the same (DEVIATIONS.md, 2026-12-24)
+        sim_audit.record(2, [_a_tag(2, items)], False, items=items, path=path, agent_mistake="none")
     before = path.read_text() if path.exists() else None
-    bad = _audit_doc(2, items, _a_tag(2, items))
+    bad = _audit_doc(2, items, _a_tag(2, items), note=str(_agent_steps(2, items)[0]) if fault == "another note"
+                     else "none")
     FAULTS[fault](bad)
     with pytest.raises(SystemExit, match="Nothing recorded: 1 of 2"):
         audit_import.import_tags([_audit_doc(1, items), bad], items, path, backup=tmp_path / "backup.jsonl")

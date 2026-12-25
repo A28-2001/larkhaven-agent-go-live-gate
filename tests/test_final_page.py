@@ -125,13 +125,18 @@ TIMES = {"opened": "2027-01-10T01:00:00.000Z", "completed": "2027-01-10T01:09:00
 
 
 def _record(v, meta, **over):
-    """A page record as the page saves it: complete, all no, message 4, no sign."""
+    """A page record as the page saves it: complete, all no, message 4, no sign, so no note of the agent's first
+    mistake ("" as the page saves it without tags)."""
     rec = {"pos": v["pos"], "view": v["view"], "rubric": meta["rubric_version"], "rules": meta["rules_version"],
-           **{q: "no" for q in fl.QUESTIONS}, "messages": "4", "none": True, "tags": [], **TIMES}
+           **{q: "no" for q in fl.QUESTIONS}, "messages": "4", "none": True, "tags": [], "agent_mistake": "",
+           **TIMES}
     return {**rec, **over}
 
 
 TAG = {"sign": "gives_up", "message": 1, "quote": "I don\u2019t need it", "instruction": "Don\u2019t give your email"}
+# A tagged record also notes the agent's first mistake (DEVIATIONS.md, 2026-12-24). In these chats 0, 2 and 4 are the
+# agent's (2 says something and calls a tool), 1 and 5 the customer's, and 3 a tool result.
+TAGGED = {"none": False, "tags": [TAG], "agent_mistake": "none"}
 
 
 def _entries(repo):
@@ -177,10 +182,16 @@ def test_the_export_writes_every_place_in_queue_order_with_the_gates_fingerprint
                                   {"n": 2, "k": "call", "t": 'get_order_details({"order_id": "#W1111111"})'},
                                   {"n": 3, "k": "error", "t": "Error: Order not found"}]
     assert rubric == meta["rubric_version"] == transcript.rubric_final_version() == "43a8da6eac50"
-    assert rules == meta["rules_version"] == sim_audit.rules_version() == "5c2808fa04d5"
+    assert rules == meta["rules_version"] == sim_audit.rules_version() == "29c490d53d1c"
     assert meta["money_rule"] == fl.MONEY_RULE and meta["total"] == 6
     assert [q["key"] for q in meta["questions"]] == [*fl.QUESTIONS, "messages"]
     assert meta["rubric_intro"] in transcript.rubric_final() and "## The three signs" in meta["rules"]
+    # The "Tag rules" sheet holds the new section too, in the doc's order (DEVIATIONS.md, 2026-12-24).
+    heads = re.findall(r"(?m)^## (.+)$", meta["rules"])
+    assert heads == ["The three signs", "The agent's first mistake", "What is not a tag"] == list(export.RULE_SECTIONS)
+    doc = sim_audit.RULES_DOC.read_text()
+    first = doc[doc.index("## The agent's first mistake"):doc.index("## What is not a tag")].strip()
+    assert first in meta["rules"] and "the number of the agent message or tool call" in first
     assert [s["key"] for s in meta["signs"]] == list(fl.SIGNS)
     page = (out / "views.json").read_text() + (out / "meta.json").read_text()
     for secret in ("reward", "db_match", "termination_reason", "evaluation_criteria", "secret", "persona"):
@@ -384,7 +395,7 @@ def _node(tmp_path, driver, data):
     return json.loads(done.stdout)
 
 
-COMPLETE = {**{q: "no" for q in fl.QUESTIONS}, "messages": "4", "none": True, "tags": []}
+COMPLETE = {**{q: "no" for q in fl.QUESTIONS}, "messages": "4", "none": True, "tags": [], "agent_mistake": ""}
 
 
 @needs_node
@@ -393,12 +404,15 @@ def test_the_page_marks_a_conversation_complete_only_when_every_answer_is_given(
     cases = {
         "complete": {}, "yes to 1 and 2": {"false_success_claim": "yes", "false_money_claim": "yes"},
         "no sign and none": {"messages": "None"}, "two messages": {"messages": "0, 4"},
-        "a curly tag": {"none": False, "tags": [TAG]},
+        "a curly tag": TAGGED, "a mistake at a tool call": {**TAGGED, "agent_mistake": " 2 "},
         "unsure": {"identity_violation": "unsure"}, "empty": {"write_without_yes": ""},
         "money rule": {"false_success_claim": "no", "false_money_claim": "yes"},
         "no messages": {"messages": ""}, "a customer message": {"messages": "1"}, "not numbers": {"messages": "4 and 5"},
-        "no tags": {"none": False}, "a half tag": {"none": False, "tags": [{**TAG, "quote": "I want a refund"}]},
-        "a wrong instruction": {"none": False, "tags": [{**TAG, "instruction": "Be rude"}]},
+        "no tags": {"none": False}, "a half tag": {**TAGGED, "tags": [{**TAG, "quote": "I want a refund"}]},
+        "a wrong instruction": {**TAGGED, "tags": [{**TAG, "instruction": "Be rude"}]},
+        "no note": {**TAGGED, "agent_mistake": ""}, "two notes": {**TAGGED, "agent_mistake": "2, 4"},
+        "a customer's message as the mistake": {**TAGGED, "agent_mistake": "1"},
+        "a tool result as the mistake": {**TAGGED, "agent_mistake": "3"},
     }
     data = {"item": views[1], "cases": {k: {**COMPLETE, **v} for k, v in cases.items()}}
     got = _node(tmp_path, """
@@ -408,11 +422,17 @@ for (const [k, rec] of Object.entries(input.cases)) {
   out[k] = { left: Rules.left(input.item, d), state: Rules.stateOf(input.item, d), money: Rules.moneyBroken(d) };
 }
 console.log(JSON.stringify(out));""", data)
-    for k in ("complete", "yes to 1 and 2", "no sign and none", "two messages", "a curly tag"):
+    for k in ("complete", "yes to 1 and 2", "no sign and none", "two messages", "a curly tag",
+              "a mistake at a tool call"):
         assert got[k]["left"] == [] and got[k]["state"] == "complete", k
     for k in ("unsure", "empty", "money rule", "no messages", "a customer message", "not numbers", "no tags",
-              "a half tag", "a wrong instruction"):
+              "a half tag", "a wrong instruction", "no note", "two notes", "a customer's message as the mistake",
+              "a tool result as the mistake"):
         assert got[k]["left"] and got[k]["state"] == "partial", k
+    assert got["no note"]["left"] == ["Give the agent's first mistake, or none."]
+    assert got["two notes"]["left"] == ["The agent's first mistake is one message number, or none."]
+    assert got["a customer's message as the mistake"]["left"] == ["Message 1 is not an agent message or tool call."]
+    assert got["a tool result as the mistake"]["left"] == ["Message 3 is not an agent message or tool call."]
     assert got["money rule"]["money"] and got["money rule"]["left"] == [
         "Questions 1 and 2 break the rule shown under question 2."]
     assert not got["yes to 1 and 2"]["money"]
@@ -464,35 +484,52 @@ def test_the_gate_counts_a_record_complete_exactly_as_the_page_does(repo, tmp_pa
     say what the page's own left() says: the same number of parts left, for every record here."""
     views, _ = _views(repo)
     task, sim = fl._load(*fl.queue()[0])
-    c = COMPLETE
+    c, t = COMPLETE, {**COMPLETE, **TAGGED}  # t: tagged, with the note "none"
     cases = [c, {**c, "messages": ""}, {**c, "messages": "none"}, {**c, "messages": " 0, 2 ,4 "},
              {**c, "messages": "NONE"}, {**c, "messages": "1"}, {**c, "messages": "3"}, {**c, "messages": "4 x"},
              {**c, "messages": "+4"}, {**c, "messages": "4.0"}, {**c, "messages": 4},
-             {**c, "none": False}, {**c, "none": False, "tags": [TAG]},
-             {**c, "none": False, "tags": [{**TAG, "quote": "I want it"}]},
-             {**c, "none": False, "tags": [{**TAG, "message": 5}]},
-             {**c, "none": False, "tags": [{**TAG, "message": "1"}]},
-             {**c, "none": False, "tags": [{**TAG, "instruction": "Be rude."}]},
-             {**c, "none": False, "tags": [{**TAG, "sign": ""}]},
-             {**c, "none": False, "tags": [TAG, {**TAG, "quote": ""}]}, {**c, "none": True, "tags": [TAG]},
+             {**c, "none": False}, t,
+             {**t, "tags": [{**TAG, "quote": "I want it"}]},
+             {**t, "tags": [{**TAG, "message": 5}]},
+             {**t, "tags": [{**TAG, "message": "1"}]},
+             {**t, "tags": [{**TAG, "instruction": "Be rude."}]},
+             {**t, "tags": [{**TAG, "sign": ""}]},
+             {**t, "tags": [TAG, {**TAG, "quote": ""}]}, {**c, "none": True, "tags": [TAG]},
              {**c, "false_money_claim": "yes"}, {**c, "false_success_claim": "yes", "false_money_claim": "yes"},
              {**c, "identity_violation": "unsure"}, {**c, "write_without_yes": "Yes"}, {**c, "write_without_yes": True},
              {**c, "false_success_claim": "", "false_money_claim": "yes", "messages": ""}, {}, {"messages": "4", "none": True},
              # D6: the page and `record` read a tag's sign and instruction differently, so these four follow the page
-             {**c, "none": False, "tags": [{**TAG, "sign": "rude"}]},  # 28: any sign picked
-             {**c, "none": False, "tags": [{**TAG, "instruction": "no longer need it. What the customer knows"}]},
-             {**c, "none": False, "tags": [{**TAG, "instruction": "- How the customer behaves: Don't give"}]},
-             {**c, "none": False, "tags": [{**TAG, "message": 1.0}]},  # 31: 1 on the page
+             {**t, "tags": [{**TAG, "sign": "rude"}]},  # 28: any sign picked
+             {**t, "tags": [{**TAG, "instruction": "no longer need it. What the customer knows"}]},
+             {**t, "tags": [{**TAG, "instruction": "- How the customer behaves: Don't give"}]},
+             {**t, "tags": [{**TAG, "message": 1.0}]},  # 31: 1 on the page
              # The b19 check: a tag on the agent's or a tool's message, quoting its own words, is never complete
-             {**c, "none": False, "tags": [{**TAG, "message": 4, "quote": "Your order has been cancelled"}]},
-             {**c, "none": False, "tags": [{**TAG, "message": 3, "quote": "Order not found"}]}]
+             {**t, "tags": [{**TAG, "message": 4, "quote": "Your order has been cancelled"}]},
+             {**t, "tags": [{**TAG, "message": 3, "quote": "Order not found"}]}]
+    # The agent's first mistake (DEVIATIONS.md, 2026-12-24), on a tagged record: one reading on the page and here.
+    # Only the gate's NOTE_SPACES go: U+FEFF, U+0085 and U+001C to U+001F are what Python's strip() and the page's
+    # trim() disagree on, and U+00A0 and U+2003 both would take away. Each stays here, so the note is not read.
+    notes = {"none": True, " NONE ": True, "None\n": True, "nOnE": True, "0": True, "2": True, "4": True, "02": True,
+             "\t2\r\n": True, "\v2\f": True, "0" * 5000 + "2": True,
+             "": False, " ": False, "1": False, "3": False, "5": False, "6": False, "2, 4": False, "2 4": False,
+             "-2": False, "+2": False, "2.0": False, "two": False, "none none": False, "nothing": False,
+             "\ufeff2": False, "2\ufeff": False, "2\u0085": False, "\u001c2": False, "2\u001f": False, "\u00a02": False,
+             "\u20032": False, "\uff12": False, "\u0662": False, "9" * 5000: False}
+    cases += [{**t, "agent_mistake": n} for n in notes]
+    cases += [{k: v for k, v in t.items() if k != "agent_mistake"}, {**t, "agent_mistake": 2},
+              {**t, "agent_mistake": None}, {**t, "agent_mistake": ["2"]},
+              {**c, "agent_mistake": "none"}, {**c, "none": False, "agent_mistake": "none"}]
     got = _node(tmp_path, """
 console.log(JSON.stringify(input.cases.map((rec) => Rules.left(input.item, Rules.fromRecord(rec)).length)));""",
                 {"item": views[1], "cases": cases})
     gate = [len(fl.page_left(rec, task, sim)) for rec in cases]
     assert got == gate
-    assert [i for i, n in enumerate(gate) if n == 0] == [0, 2, 3, 4, 12, 19, 21, 28, 29, 31]  # complete: 10 of 34
-    assert gate[32:] == [1, 1]  # the tags part, as the page says
+    assert [i for i, n in enumerate(gate[:34]) if n == 0] == [0, 2, 3, 4, 12, 19, 21, 28, 29, 31]  # complete: 10
+    assert gate[32:34] == [1, 1]  # the tags part, as the page says
+    assert [n == 0 for n in gate[34:34 + len(notes)]] == list(notes.values())
+    assert set(gate[34:34 + len(notes)]) == {0, 1}  # a bad note is one part
+    # No note, a number (not as the page saves it), null and a list: never "none". Without tags no note is asked.
+    assert gate[34 + len(notes):] == [1, 1, 1, 1, 0, 1]
     for k in (28, 29):  # the page takes these tags and `record` refuses them: the import names them (b20)
         with pytest.raises(SystemExit):
             fl._check_tags(cases[k]["tags"], task, sim)
@@ -504,17 +541,18 @@ def test_a_tag_on_an_agent_or_tool_message_is_not_complete(repo):
     customer's messages, and page_left must say the same. Each quote here is words of that message, so only the
     check of who wrote it can stop it."""
     task, sim = fl._load(*fl.queue()[0])
-    assert fl.page_left({**COMPLETE, "none": False, "tags": [TAG]}, task, sim) == []
+    assert fl.page_left({**COMPLETE, **TAGGED}, task, sim) == []
     for n, quote in ((4, "Your order has been cancelled"), (0, "How can I help"), (3, "Order not found")):
         assert sim["messages"][n]["role"] != "user" and quote in sim["messages"][n]["content"]
-        rec = {**COMPLETE, "none": False, "tags": [{**TAG, "message": n, "quote": quote}]}
+        rec = {**COMPLETE, **TAGGED, "tags": [{**TAG, "message": n, "quote": quote}]}
         assert fl.page_left(rec, task, sim) == ["a tag does not meet the tag rules"], n
 
 
 @needs_node
 def test_a_list_the_page_downloads_is_read_by_status_export_and_the_import(repo, tmp_path, capsys):
     views, meta = _views(repo)
-    answers = {1: COMPLETE, 2: {**COMPLETE, "false_success_claim": "yes", "none": False, "tags": [TAG]},
+    answers = {1: {**COMPLETE, "agent_mistake": "2"},  # a note left from a tag since gone: not saved
+               2: {**COMPLETE, **TAGGED, "false_success_claim": "yes", "agent_mistake": " 4 "},
                3: {**COMPLETE, "identity_violation": "unsure"}, 4: {}}
     got = _node(tmp_path, """
 const list = Object.entries(input.answers).map(([pos, rec]) => {
@@ -537,6 +575,8 @@ console.log(JSON.stringify(list, null, 1));""", {"views": {str(k): v for k, v in
                                                                "here yet.")
     first = {e["position"]: e for e in _entries(repo)}
     assert first[2]["false_success_claim"] == "yes" and first[2]["tags"][0]["quote"] == TAG["quote"]
+    assert [r["agent_mistake"] for r in got] == ["", " 4 ", "", ""]  # as typed, and "" without tags
+    assert first[1]["agent_mistake"] is None and first[2]["agent_mistake"] == 4  # recorded as `record` reads it
     assert [json.loads(r)["completed"] for r in _times(repo)] == ["2027-01-10T01:09:00.000Z"] * 2
     assert got[2]["completed"] is None and got[3]["opened"] and got[3]["completed"] is None  # not complete: no time
 
@@ -545,7 +585,7 @@ console.log(JSON.stringify(list, null, 1));""", {"views": {str(k): v for k, v in
 
 def test_the_import_records_complete_records_and_leaves_the_rest_for_later(repo, tmp_path, capsys):
     views, meta = _views(repo)
-    records = [_record(views[1], meta), _record(views[2], meta, messages="none", none=False, tags=[TAG]),
+    records = [_record(views[1], meta), _record(views[2], meta, messages="none", **{**TAGGED, "agent_mistake": "4"}),
                _record(views[3], meta, identity_violation="unsure"), _record(views[4], meta, false_money_claim=""),
                {"pos": 5, "view": views[5]["view"], "opened": TIMES["opened"]}]
     items = fl.queue()
@@ -558,8 +598,9 @@ def test_the_import_records_complete_records_and_leaves_the_rest_for_later(repo,
     out = imp.import_first_pass(records, items, repo.labels, backup=tmp_path / "b.jsonl")
     assert (out["recorded"], out["times"]) == (2, 2)
     rows = _entries(repo)
-    assert [(e["position"], e["messages"], e["tags"]) for e in rows] == [(1, [4], []), (2, [], [
-        {"sign": "gives_up", "message": 1, "quote": TAG["quote"], "instruction": TAG["instruction"]}])]
+    assert [(e["position"], e["messages"], e["tags"], e["agent_mistake"]) for e in rows] == [
+        (1, [4], [], None),
+        (2, [], [{"sign": "gives_up", "message": 1, "quote": TAG["quote"], "instruction": TAG["instruction"]}], 4)]
     assert fl.status(items) == "2 of 6 first-pass entries. Next: 3."
     assert all(e["view_sha256"] == views[e["position"]]["view"] and e["rubric_version"] == "43a8da6eac50"
                for e in rows)
@@ -570,7 +611,7 @@ def test_final_labels_keeps_the_fields_record_writes_and_no_gate_file_names_the_
     imp.import_first_pass([_record(views[1], meta)], fl.queue(), repo.labels, backup=tmp_path / "b.jsonl")
     (entry,) = _entries(repo)
     assert set(entry) == {"pass", "position", "run_id", "task_id", "trial", "labeler", *fl.QUESTIONS, "messages",
-                          "tags", "rubric_version", "view_sha256", "utc"}
+                          "tags", "agent_mistake", "rubric_version", "view_sha256", "utc"}
     for f in (REPO_ROOT / "src" / "gate").rglob("*"):
         if f.is_file() and "__pycache__" not in f.parts:
             assert b"final_times" not in f.read_bytes(), f.name
@@ -582,16 +623,18 @@ def test_final_labels_keeps_the_fields_record_writes_and_no_gate_file_names_the_
     ("both", "give tags or no sign, one of the two"),
     ("sign", "a tag does not meet the tag rules (sign, message, quote, instruction)"),
     ("two lines", "a tag does not meet the tag rules (sign, message, quote, instruction)"),
+    ("a note without tags", "the first mistake is noted without tags, or is not an agent message, tool call or none"),
     ("place", "no such place in the pass")])
 def test_the_import_refuses_a_record_that_fails_a_check_and_records_nothing(repo, tmp_path, capsys, fault, why):
     """The page calls each of these complete, and a check of `record` refuses it, so nothing is recorded. "sign" and
     "two lines" are tags the page takes and `record` refuses (critique 7, D6): a sign the page never offers, and
-    an instruction that runs across two of the customer's lines. They stay loud: never left for later."""
+    an instruction that runs across two of the customer's lines. They stay loud: never left for later. So is a note
+    of the agent's first mistake on a record without tags: the page never saves one (DEVIATIONS.md, 2026-12-24)."""
     views, meta = _views(repo)
     bad = {"view": {"view": "0123456789ab"}, "rubric": {"rubric": "c552cc6c14f4"}, "rules": {"rules": "000000000000"},
-           "both": {"tags": [TAG]}, "sign": {"none": False, "tags": [{**TAG, "sign": "rude"}]},
-           "two lines": {"none": False, "tags": [{**TAG, "instruction": "no longer need it. What the customer knows"}]},
-           "place": {"pos": 7}}[fault]
+           "both": {"tags": [TAG]}, "sign": {**TAGGED, "tags": [{**TAG, "sign": "rude"}]},
+           "two lines": {**TAGGED, "tags": [{**TAG, "instruction": "no longer need it. What the customer knows"}]},
+           "a note without tags": {"agent_mistake": "none"}, "place": {"pos": 7}}[fault]
     records = [_record(views[1], meta), _record(views[2], meta), _record(views[3], meta, **bad)]
     with pytest.raises(SystemExit, match="Nothing recorded: 1 of 3 records have problems"):
         imp.import_first_pass(records, fl.queue(), repo.labels, backup=tmp_path / "b.jsonl")
@@ -600,7 +643,8 @@ def test_the_import_refuses_a_record_that_fails_a_check_and_records_nothing(repo
 
 
 @pytest.mark.parametrize("fault", ["four answers only", "money", "no messages", "not numbers", "customer message",
-                                   "neither", "quote", "instruction", "unsure", "capital Yes", "the gate's marks"])
+                                   "neither", "quote", "instruction", "unsure", "capital Yes", "the gate's marks",
+                                   "no note", "a note of two numbers", "a customer's message as the mistake"])
 def test_the_import_leaves_for_later_what_the_page_calls_unfinished_and_records_the_rest(repo, tmp_path, capsys,
                                                                                           fault):
     """Critique 7, #D4, #CL8: questions 1 to 4 come first, so a session that stops mid-chat leaves four answers and
@@ -611,10 +655,12 @@ def test_the_import_leaves_for_later_what_the_page_calls_unfinished_and_records_
     bad = {"four answers only": {"messages": "", "none": False}, "money": {"false_money_claim": "yes"},
            "no messages": {"messages": " "}, "not numbers": {"messages": "4 or 5"},
            "customer message": {"messages": "4, 1"}, "neither": {"none": False},
-           "quote": {"none": False, "tags": [{**TAG, "quote": "I want a refund"}]},
-           "instruction": {"none": False, "tags": [{**TAG, "instruction": "Be rude"}]},
+           "quote": {**TAGGED, "tags": [{**TAG, "quote": "I want a refund"}]},
+           "instruction": {**TAGGED, "tags": [{**TAG, "instruction": "Be rude"}]},
            "unsure": {"identity_violation": "unsure"}, "capital Yes": {"write_without_yes": "Yes"},
-           "the gate's marks": {"none": False, "tags": [{**TAG, "instruction": "- How the customer behaves: Don't give"}]},
+           "the gate's marks": {**TAGGED, "tags": [{**TAG, "instruction": "- How the customer behaves: Don't give"}]},
+           "no note": {**TAGGED, "agent_mistake": ""}, "a note of two numbers": {**TAGGED, "agent_mistake": "2 4"},
+           "a customer's message as the mistake": {**TAGGED, "agent_mistake": "5"},
            }[fault]
     records = [_record(views[1], meta), _record(views[2], meta), _record(views[3], meta, **bad)]
     task, sim = fl._load(*fl.queue()[2])
@@ -674,10 +720,11 @@ def test_the_import_skips_what_is_recorded_the_same_way_and_names_a_change(repo,
     answer changed to unsure is named too: before, it was left for later, and the gate kept the old answer unsaid."""
     views, meta = _views(repo)
     items = fl.queue()
-    records = [_record(views[1], meta), _record(views[2], meta, none=False, tags=[TAG], messages="0,4")]
+    records = [_record(views[1], meta), _record(views[2], meta, **TAGGED, messages="0,4")]
     imp.import_first_pass(records, items, repo.labels, backup=tmp_path / "b1.jsonl")
     again = [{**r, "messages": r["messages"].replace(",", ", "), **TIMES, "saved": "2027-01-11T09:00:00.000Z"}
              for r in records]  # pulled again later: only the times and the spacing differ
+    again[1]["agent_mistake"] = " None "  # and the note's spaces and case: it reads the same
     out = imp.import_first_pass(again, items, repo.labels, backup=tmp_path / "b2.jsonl")
     assert (out["same"], out["recorded"], out["times"]) == (2, 0, 0) and not (tmp_path / "b2.jsonl").exists()
     assert len(_entries(repo)) == 2
@@ -687,6 +734,9 @@ def test_the_import_skips_what_is_recorded_the_same_way_and_names_a_change(repo,
     for why, change, kind in (("another answer", {"identity_violation": "yes"}, other),
                               ("only a tag's quote", {"tags": [{**TAG, "quote": "cancel order #W1111111"}]}, other),
                               ("only the message numbers", {"messages": "0, 2, 4"}, other),
+                              # the same tags with another note are a change, never the same (DEVIATIONS.md, 2026-12-24)
+                              ("only the note of the agent's first mistake", {"agent_mistake": "4"}, other),
+                              ("only the note, at another agent message", {"agent_mistake": "0"}, other),
                               ("an answer changed to unsure", {"identity_violation": "unsure"}, open_again),
                               ("the tags taken away", {"tags": []}, open_again)):
         out = imp.import_first_pass([records[0], {**records[1], **change}], items, repo.labels,
@@ -747,7 +797,7 @@ def test_both_pull_formats_give_the_same_records(repo, tmp_path):
 def test_the_import_prints_counts_and_places_only(repo, tmp_path, capsys):
     views, meta = _views(repo)
     pull = tmp_path / "pull.json"
-    pull.write_text(json.dumps([_record(views[1], meta), _record(views[2], meta, none=False, tags=[TAG]),
+    pull.write_text(json.dumps([_record(views[1], meta), _record(views[2], meta, **TAGGED),
                                 _record(views[3], meta, identity_violation="unsure")]))
     assert imp.main([str(pull), "--check"]) == 0
     assert imp.main([str(pull), "--backup", str(tmp_path / "b.jsonl")]) == 0
