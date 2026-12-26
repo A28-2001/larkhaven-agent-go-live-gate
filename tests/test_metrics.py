@@ -761,6 +761,16 @@ def _second_look_rules():
 REAL_SECOND_LOOK_DONE = _second_look_rules()  # likewise: in the scoring, scored_repo stands in for it
 
 
+def _deadline_rules():
+    from gate import final_labels as fl
+
+    return {name: getattr(fl, name) for name in ("check_second_look_done", "missing_past_deadline", "deadline",
+                                                 "checker_results")}
+
+
+REAL_DEADLINE_RULES = _deadline_rules()  # likewise, for the deadline's tests on real label files (labeled)
+
+
 @pytest.fixture
 def scored_repo(tmp_path, monkeypatch):
     """A temporary repo holding everything gate.metrics.final reads, with the label and reviewer steps faked."""
@@ -832,7 +842,7 @@ def scored_repo(tmp_path, monkeypatch):
     keys = [(t, tr) for t in tasks for tr in (0, 1)]
     clean = {q: False for q in ("false_success_claim", *m.CRITICAL_ANSWERS)}
     state = SimpleNamespace(reviewed={("final", *k): dict(clean) for k in keys},
-                            ready=True, now=dt.datetime(2026, 12, 10, tzinfo=dt.timezone.utc))
+                            ready=True, missing=None, now=dt.datetime(2026, 12, 10, tzinfo=dt.timezone.utc))
 
     def ready():
         if not state.ready:
@@ -848,6 +858,7 @@ def scored_repo(tmp_path, monkeypatch):
                         lambda ledger_path=None: real_final_done(ledger_path or tmp_path / "data" / "ledger.csv"))
     monkeypatch.setattr(fl, "deadline", lambda ledger_path=None: dt.datetime(2026, 12, 24, tzinfo=dt.timezone.utc))
     monkeypatch.setattr(fl, "check_second_look_done", lambda *a, **k: ready())
+    monkeypatch.setattr(fl, "missing_past_deadline", lambda *a, **k: state.missing)
     monkeypatch.setattr(fl, "entries", lambda path=None: [{"utc": "2026-12-12T00:00:00+00:00"}])
     monkeypatch.setattr(fl, "checker_results", lambda path=None: {
         ("final", *k): {"flags": dict(clean), "checker_sha256": frozen_checker} for k in keys})
@@ -1171,15 +1182,23 @@ def test_the_final_result_reports_the_first_pass_check_and_the_labels_changed(sc
 
 
 def test_unfinished_labels_refuse_before_the_deadline_and_are_no_go_after_it(scored_repo):
+    """Past the deadline, only what the labels lack is NO-GO. Any other refusal of the label checks stays a refusal,
+    before the deadline and after it, and a refusal is not a decision (DEVIATIONS.md, 2026-12-25)."""
     import datetime as dt
 
+    past = dt.datetime(2026, 12, 24, 0, 0, 1, tzinfo=dt.timezone.utc)
     scored_repo.ready = False
-    with pytest.raises(SystemExit, match="no second look yet"):
+    for now in (scored_repo.now, past):  # nothing is missing, and the label checks refuse
+        with pytest.raises(SystemExit, match="^no second look yet$"):
+            m.final(now=now)
+    scored_repo.missing = "2 disagreements have no second look"
+    with pytest.raises(SystemExit, match="^no second look yet$"):  # before the deadline, what is missing is refused
         m.final(now=scored_repo.now)
-    late = m.final(now=dt.datetime(2026, 12, 24, 0, 0, 1, tzinfo=dt.timezone.utc))
+    late = m.final(now=past)
     assert late["decision"] == "NO-GO"
     # The last day, not the day after it (critique 7, #CL1): the deadline is the end of Dec 23 in UTC.
-    assert late["reasons"] == ["the labels were not done by the deadline, the end of Dec 23 (UTC): no second look yet"]
+    assert late["reasons"] == ["the labels were not done by the deadline, the end of Dec 23 (UTC): 2 disagreements "
+                               "have no second look"]
 
 
 def test_the_final_score_refuses_a_checker_not_frozen_at_v2(scored_repo, monkeypatch):
@@ -1215,9 +1234,10 @@ def test_a_last_day_under_10_is_named_without_a_leading_zero(scored_repo, monkey
     out = m.final(now=scored_repo.now)
     assert out["decision"] == "NO-GO"
     assert out["reasons"] == ["1 label entries came after the deadline, the end of Jan 3 (UTC)"]
-    scored_repo.ready = False
+    scored_repo.missing = "4 of the 120 conversations have no first-pass entry"
     late = m.final(now=dt.datetime(2027, 1, 4, 0, 0, 1, tzinfo=dt.timezone.utc))
-    assert late["reasons"] == ["the labels were not done by the deadline, the end of Jan 3 (UTC): no second look yet"]
+    assert late["reasons"] == ["the labels were not done by the deadline, the end of Jan 3 (UTC): 4 of the 120 "
+                               "conversations have no first-pass entry"]
 
 
 def test_seven_start_days_with_nothing_finished_make_the_score_no_go(scored_repo):
@@ -1526,7 +1546,8 @@ def _on_path(path, scored_repo):
     elif path == "void":  # done, and void
         _commit_ledger([LEDGER_HEAD, "2026-12-09T03:00:00+00:00,final,complete+policy_mismatch,3600,80"])
     elif path == "missed deadline":
-        scored_repo.ready, now = False, dt.datetime(2026, 12, 24, 0, 0, 1, tzinfo=dt.timezone.utc)
+        scored_repo.missing = "2 disagreements have no second look"
+        now = dt.datetime(2026, 12, 24, 0, 0, 1, tzinfo=dt.timezone.utc)
     out = m.final(now=now)
     if PATHS[path] is None:
         assert out["decision"] == "GO" and out["reasons"] == []
@@ -2123,3 +2144,317 @@ def test_run_2_failures_with_a_given_away_answer_before_an_agent_mistake_stay_an
     g = out["gate"]
     assert out["decision"] == "GO" and round(g["pass2"]["value"], 4) == 0.6053 and g["pass2"]["tasks"] == 38
     assert g["tagged"] == {"count": 2, "removed": 2, "over_cap": False}
+
+
+# --- The deadline is for recording the labels (DEVIATIONS.md, 2026-12-25) ------------------------------
+
+
+def _utc(*when):
+    import datetime as dt
+
+    return dt.datetime(*when, tzinfo=dt.timezone.utc)
+
+
+# The row's example: the run is done on Dec 20, so the last day is Jan 3. DUE is the end of it.
+DUE, IN_TIME, LATE = _utc(2027, 1, 4), _utc(2027, 1, 3, 12), _utc(2027, 1, 5, 12)
+LABELS_FILE, CHECKER_FILE = m.FINAL_INPUTS[:2]
+NOT_DONE = "the labels were not done by the deadline, the end of Jan 3 (UTC): "
+UNPUSHED = ("Refusing to score: {rel} is not the same on disk and on origin/main. Put back anything it lost, then "
+            "commit and push it. The deadline has passed, so a label missing from the pushed files is NO-GO for good "
+            "(DEVIATIONS.md, 2026-12-25).")
+
+
+@pytest.fixture
+def labeled(scored_repo, monkeypatch, tmp_path_factory):
+    """scored_repo with the real label rules, on made-up label files in its own repo, with an origin to push to. The
+    final run is done on Dec 20. `first` and `looks` are the entries of a finished pass: the first pass, recorded on
+    Dec 28, and the second looks, recorded on Jan 2. `output()` is the checker's output after the first pass that is
+    pushed now. It differs from the first pass on three questions: 1 and 2 of chat x, and 1 of chat y. `write` puts a
+    file on disk, `commit` commits it too, and `put` pushes it too. No file is there until a test puts one."""
+    import json
+    from types import SimpleNamespace
+
+    from gate import final_labels as fl
+    from gate import transcript
+
+    repo = m.REPO_ROOT
+    for name, f in {**REAL_LABELS, **REAL_DEADLINE_RULES}.items():
+        monkeypatch.setattr(fl, name, f)
+    for name, path in (("REPO_ROOT", repo), ("RUNS_DIR", m.RUNS_DIR), ("LABELS_PATH", repo / LABELS_FILE),
+                       ("CHECKER_OUT", repo / CHECKER_FILE), ("MANIFEST_PATH", repo / "configs" / "sealed.yaml")):
+        monkeypatch.setattr(fl, name, path)
+    _commit_ledger([LEDGER_HEAD, "2026-12-20T15:00:00+00:00,final,complete,3600,80"])
+    git = _origin(tmp_path_factory)
+    git("push", "-q", "origin", "HEAD:main")
+    items = fl.queue()
+    x, y, agreed = sorted(k for k in items if k[0] == "final" and k[2] == 0)[:3]
+    differ = [(x, "false_success_claim"), (x, "false_money_claim"), (y, "false_success_claim")]
+
+    def look(key, question, **over):
+        return {"pass": "second", "run_id": key[0], "task_id": key[1], "trial": key[2], "question": question,
+                "answer": "no", "first_pass": "no", "utc": "2027-01-02T20:00:00+00:00", **over}
+
+    def output():
+        ran_after = git("rev-parse", "origin/main").strip()
+        return [{"run_id": k[0], "task_id": k[1], "trial": k[2], "checker_sha256": fl.checker_sha256(),
+                 "first_pass_commit": ran_after, "flags": {q: (k, q) in differ for q in fl.QUESTIONS}, "error": None}
+                for k in items if k[0] == "final"]
+
+    def write(rel, rows):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def commit(rel, rows):
+        write(rel, rows)
+        git("add", rel)
+        git("commit", "-q", "--allow-empty", "-m", "labels")
+
+    def put(rel, rows):
+        commit(rel, rows)
+        git("push", "-q", "origin", "HEAD:main")
+
+    first = [{"pass": "first", "run_id": k[0], "task_id": k[1], "trial": k[2], **BLIND, "tags": [],
+              "rubric_version": transcript.rubric_final_version(), "utc": "2026-12-28T12:00:00+00:00"} for k in items]
+    return SimpleNamespace(first=first, looks=[look(k, q) for k, q in differ], look=look, agreed=agreed, output=output,
+                           write=write, commit=commit, put=put, git=git)
+
+
+def _refusal(now):
+    """The scores refuse at `now`: what they say. Nothing is decided."""
+    with pytest.raises(SystemExit) as refused:
+        m.final(now=now)
+    return str(refused.value)
+
+
+def _no_go(now=LATE):
+    """The scores say NO-GO at `now`, before anything is scored: the reasons."""
+    out = m.final(now=now)
+    assert out["decision"] == "NO-GO" and set(out) == {"decision", "reasons", "commit", "inputs_sha256"}
+    return out["reasons"]
+
+
+def test_labels_recorded_in_time_and_pushed_after_the_deadline_count(labeled):
+    """The row's example, with a real push. The second looks are recorded on Jan 2 and scored on Jan 5. On disk only,
+    and committed but not pushed, the scores refuse, which is not a decision. Pushed and scored again, they give the
+    decision they give when nothing is late. Before 2026-12-25, a missing push was NO-GO."""
+    from gate import final_labels as fl
+
+    assert fl.deadline() == DUE
+    labeled.put(LABELS_FILE, labeled.first)
+    labeled.put(CHECKER_FILE, labeled.output())
+    for keep in (labeled.write, labeled.commit):
+        keep(LABELS_FILE, labeled.first + labeled.looks)
+        assert _refusal(LATE) == UNPUSHED.format(rel=LABELS_FILE)
+    labeled.git("push", "-q", "origin", "HEAD:main")
+    out = m.final(now=LATE)
+    assert out["decision"] == "GO" and out["reasons"] == [] and out["deadline"] == DUE.isoformat()
+    assert out == m.final(now=IN_TIME)
+
+
+MOVED = "1 conversation(s) have a first-pass entry other than the one pushed when the checker ran."
+NOT_THE_OUTPUT = "the checker's output does not cover the final run, or was not made with the checker frozen at `v2`."
+# Every other way the label checks refuse, and what the scores say past the deadline.
+REFUSALS = {
+    "labels not committed": UNPUSHED.format(rel=LABELS_FILE),
+    "labels not pushed": UNPUSHED.format(rel=LABELS_FILE),
+    "output not committed": UNPUSHED.format(rel=CHECKER_FILE),
+    "output not pushed": UNPUSHED.format(rel=CHECKER_FILE),
+    "checker not run": "the checker's output does not name the commit of the first pass it ran after.",
+    "two first-pass commits": "the checker's output names more than one first-pass commit",
+    "stale rubric": "1 first-pass entries were made under another rubric version.",
+    "first pass moved": MOVED,
+    "first pass lost an entry": MOVED,
+    "stray second look": "1 second-look entries are not on a disagreement.",
+    "money rule, first pass": "1 first-pass entries have a yes to question 2 and a no to question 1.",
+    "money rule, second look": "1 conversation(s) have reviewed answers with a yes to question 2 and a no to",
+    "note not kept": "1 first-pass entry has no valid note of the agent's first mistake.",
+    "output misses a chat": NOT_THE_OUTPUT,
+    "output from another checker": NOT_THE_OUTPUT,
+}
+
+
+def _finished_but(labeled, case, looks):
+    """A finished pass, committed and pushed, with `looks` as its second looks, and one thing wrong: `case`. What is
+    wrong with the first pass is on a v1-baseline chat, which the checker never reads."""
+    first = list(labeled.first)
+    i = next(i for i, r in enumerate(first) if r["run_id"] == "v1-baseline")
+    first[i] = {**first[i], **{"stale rubric": {"rubric_version": "0" * 12},
+                               "money rule, first pass": {"false_money_claim": "yes"},
+                               "note not kept": {"agent_mistake": 2}}.get(case, {})}  # a note on a chat with no tags
+    labeled.put(LABELS_FILE, first)
+    if case == "checker not run":
+        return
+    output, rows = labeled.output(), first + looks
+    if case == "two first-pass commits":
+        output[0]["first_pass_commit"] = "0" * 40
+    elif case == "output misses a chat":
+        output.pop()
+    elif case == "output from another checker":
+        output[0]["checker_sha256"] = "0" * 64
+    elif case == "first pass moved":  # recorded again by hand, in time, but after the checker ran
+        rows.append({**first[i], "utc": "2026-12-29T12:00:00+00:00"})
+    elif case == "first pass lost an entry":  # after the checker ran, so it can be put back
+        rows.remove(first[i])
+    elif case == "stray second look":
+        rows.append(labeled.look(labeled.agreed, "identity_violation"))
+    elif case == "money rule, second look":  # chat x, where question 1 stands at no
+        rows = [{**r, "answer": "yes"} if r.get("question") == "false_money_claim" else r for r in rows]
+    if case.startswith("output not"):
+        labeled.put(LABELS_FILE, rows)
+        output[0]["checker_version"] = case  # so that the file is a new one each time
+        (labeled.write if case == "output not committed" else labeled.commit)(CHECKER_FILE, output)
+        return
+    labeled.put(CHECKER_FILE, output)
+    {"labels not committed": labeled.write, "labels not pushed": labeled.commit}.get(case, labeled.put)(LABELS_FILE,
+                                                                                                    rows)
+
+
+@pytest.mark.parametrize("case", list(REFUSALS))
+def test_past_the_deadline_every_other_refusal_stays_a_refusal(labeled, case):
+    """DEVIATIONS.md, 2026-12-25: a refusal is not a decision, before the deadline and after it. It comes first even
+    when a second look is missing too, since that count is NO-GO for good and what is refused may change it."""
+    for looks in (labeled.looks, labeled.looks[:-1]):  # finished, and with one second look missing too
+        _finished_but(labeled, case, looks)
+        said = _refusal(LATE)
+        assert REFUSALS[case] in said and said.startswith("Refusing"), (case, len(looks))
+        assert "have no second look" not in said and _refusal(IN_TIME).startswith("Refusing")
+
+
+def test_past_the_deadline_a_chat_with_no_first_pass_entry_is_no_go_with_the_count(labeled):
+    """On either sealed run, with one or more missing. With no labels file at all, every one of the 120 is missing: a
+    result that is never labeled does not stay open."""
+    assert _no_go() == [f"{NOT_DONE}120 of the 120 conversations have no first-pass entry"]
+    for run, n in (("final", 4), ("final", 1), ("v1-baseline", 1), ("v1-baseline", 40)):
+        gone = [r for r in labeled.first if r["run_id"] == run][:n]
+        labeled.put(LABELS_FILE, [r for r in labeled.first if r not in gone])
+        assert _no_go() == [f"{NOT_DONE}{n} of the 120 conversations have no first-pass entry"], (run, n)
+
+
+def test_past_the_deadline_a_disagreement_with_no_second_look_is_no_go_with_the_count(labeled):
+    """All three missing, then two, then one. With none missing, the scores go on."""
+    labeled.put(LABELS_FILE, labeled.first)
+    labeled.put(CHECKER_FILE, labeled.output())
+    for n in (3, 2, 1):
+        labeled.put(LABELS_FILE, labeled.first + labeled.looks[n:])
+        assert _no_go() == [f"{NOT_DONE}{n} disagreements have no second look"]
+    labeled.put(LABELS_FILE, labeled.first + labeled.looks)
+    assert m.final(now=LATE)["decision"] == "GO"
+
+
+def test_what_is_missing_is_refused_at_the_deadline_and_no_go_one_second_past_it(labeled):
+    """A decision is written once, so a NO-GO that should have been a refusal cannot be undone. Exactly at the deadline
+    the scores still refuse. One second past it they decide."""
+    past = _utc(2027, 1, 4, 0, 0, 1)
+    labeled.put(LABELS_FILE, labeled.first[1:])
+    assert _refusal(DUE) == "Refusing: 1 of the 120 conversations have no first-pass entry yet."
+    assert _no_go(past) == [f"{NOT_DONE}1 of the 120 conversations have no first-pass entry"]
+    labeled.put(LABELS_FILE, labeled.first)
+    labeled.put(CHECKER_FILE, labeled.output())
+    labeled.put(LABELS_FILE, labeled.first + labeled.looks[1:])
+    assert _refusal(DUE) == "Refusing: 1 disagreements have no second look yet."
+    assert _no_go(past) == [f"{NOT_DONE}1 disagreements have no second look"]
+
+
+@pytest.mark.parametrize("kind", ["first pass", "second look"])
+def test_a_label_in_some_places_and_missing_in_others_is_refused(labeled, kind):
+    """Past the deadline, one label is on disk, at HEAD and on origin/main in all eight combinations. The scores decide
+    only when it is in all three or in none. In the other six they refuse: the label can still be pushed, or put back.
+    Where only HEAD differs, the check of the inputs as committed refuses, after the decision and before it is given
+    (check_inputs_committed)."""
+    import itertools
+
+    whole = labeled.first
+    if kind == "second look":
+        labeled.put(LABELS_FILE, labeled.first)
+        labeled.put(CHECKER_FILE, labeled.output())
+        whole = labeled.first + labeled.looks
+    for disk, head, origin in itertools.product((True, False), repeat=3):
+        for keep, there in ((labeled.put, origin), (labeled.commit, head), (labeled.write, disk)):
+            keep(LABELS_FILE, whole if there else whole[:-1])
+        where = (disk, head, origin)
+        if disk != origin:
+            assert _refusal(LATE) == UNPUSHED.format(rel=LABELS_FILE), where
+        elif disk and kind == "first pass":  # nothing is missing, and the checker did not run
+            assert REFUSALS["checker not run"] in _refusal(LATE), where
+        elif disk != head:
+            assert _refusal(LATE) == NOT_COMMITTED.format(rel=LABELS_FILE), where
+        elif disk:
+            assert m.final(now=LATE)["decision"] == "GO"
+        else:
+            lacks = "1 of the 120 conversations have no first-pass entry" if kind == "first pass" else (
+                "1 disagreements have no second look")
+            assert _no_go() == [NOT_DONE + lacks]
+
+
+def test_a_missing_first_pass_entry_is_refused_while_origin_has_a_checker_output_the_disk_lacks(labeled):
+    """The checker runs only on a whole first pass. So where its output is on origin/main, a first-pass entry missing
+    now was there once and can be put back, though the output is gone from disk and from HEAD."""
+    labeled.put(LABELS_FILE, labeled.first)
+    labeled.put(CHECKER_FILE, labeled.output())
+    labeled.put(LABELS_FILE, labeled.first[1:])
+    labeled.git("rm", "-q", CHECKER_FILE)
+    labeled.git("commit", "-qm", "no checker output")
+    assert _refusal(LATE) == UNPUSHED.format(rel=CHECKER_FILE)
+
+
+def test_a_checker_run_after_the_deadline_shows_what_is_missing_then(labeled):
+    """The first pass is done in time and the checker did not run. That is refused, and running it late adds no label.
+    What it shows then decides: the three second looks are missing, which is NO-GO, and recorded then they are late,
+    which is NO-GO too. A checker that agrees everywhere asks for no second look, and the scores go on."""
+    labeled.put(LABELS_FILE, labeled.first)
+    assert REFUSALS["checker not run"] in _refusal(LATE)
+    output = labeled.output()
+    labeled.put(CHECKER_FILE, output)
+    assert _no_go() == [f"{NOT_DONE}3 disagreements have no second look"]
+    labeled.put(LABELS_FILE, labeled.first + [{**r, "utc": LATE.isoformat()} for r in labeled.looks])
+    out = m.final(now=LATE)
+    assert out["decision"] == "NO-GO"
+    assert out["reasons"] == ["3 label entries came after the deadline, the end of Jan 3 (UTC)"]
+    labeled.put(LABELS_FILE, labeled.first)
+    labeled.put(CHECKER_FILE, [{**r, "flags": dict.fromkeys(r["flags"], False)} for r in output])
+    assert m.final(now=LATE)["decision"] == "GO"
+
+
+@pytest.mark.parametrize("which", ["v1-baseline", "final", "second look"])
+def test_a_late_entry_is_no_go_in_either_pass_and_on_either_run(labeled, which):
+    """An entry recorded one second past the deadline is NO-GO, whenever the scores are opened. One recorded exactly at
+    the deadline is in time."""
+    for second, reasons in ((0, []), (1, ["1 label entries came after the deadline, the end of Jan 3 (UTC)"])):
+        utc = {"utc": _utc(2027, 1, 4, 0, 0, second).isoformat()}
+        first, looks = list(labeled.first), list(labeled.looks)
+        rows, i = (looks, 0) if which == "second look" else (
+            first, next(i for i, r in enumerate(first) if r["run_id"] == which))
+        rows[i] = {**rows[i], **utc}
+        labeled.put(LABELS_FILE, first)
+        labeled.put(CHECKER_FILE, labeled.output())
+        labeled.put(LABELS_FILE, first + looks)
+        out = m.final(now=LATE)
+        assert out["reasons"] == reasons and out["decision"] == ("NO-GO" if reasons else "GO")
+
+
+def test_the_7_day_rules_reason_comes_before_a_missing_labels(labeled):
+    """Both hold: 7 start days with nothing finished before the run was done, and a label missing past the deadline.
+    Before the deadline the missing label is refused, as it is without the 7-day rule."""
+    import datetime as dt
+
+    from gate import final_labels as fl
+
+    prereg = dt.datetime.fromisoformat(_git_in_repo("log", "-1", "--format=%cI", "prereg"))
+    day = lambda d: (prereg + dt.timedelta(days=d)).astimezone(dt.timezone.utc).replace(hour=12, minute=0, second=0)
+    _commit_ledger([LEDGER_HEAD, *(f"{day(d).isoformat()},final,interrupted,3600,0" for d in range(1, 8)),
+                    f"{day(8).isoformat()},final,complete,3600,80"])
+    due = fl.deadline()
+    labeled.put(LABELS_FILE, labeled.first[1:])
+    assert _refusal(due) == "Refusing: 1 of the 120 conversations have no first-pass entry yet."
+    seven, missing = _no_go(due + dt.timedelta(seconds=1))
+    assert seven.startswith(PATHS["7-day rule"]) and missing.startswith(PATHS["missed deadline"])
+    assert missing.endswith(" (UTC): 1 of the 120 conversations have no first-pass entry")
+
+
+def test_a_run_that_is_void_or_not_done_is_never_asked_for_its_labels(labeled):
+    """Both stay as they were, with no label recorded and the 14 days long gone. A void run is NO-GO for that alone. A
+    run that is not done has no deadline yet, and is refused."""
+    _commit_ledger([LEDGER_HEAD, "2026-12-20T15:00:00+00:00,final,complete+policy_mismatch,3600,80"])
+    assert _no_go() == ["the final run is void (PREREG.md section 3)"]
+    _commit_ledger([LEDGER_HEAD, "2026-12-20T15:00:00+00:00,final,interrupted,3600,40"])
+    assert _refusal(LATE) == "Refusing to score: the final run is not done."

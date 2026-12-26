@@ -26,7 +26,7 @@ The rules are fixed before the final run (`PREREG.md` section 5, plus later rows
 - From the `prereg` tag on, the runner is started on 7 different days (UTC) and no chat finishes in between, because the model or its free endpoint fails.
 - The evaluation leaves Gemma 4 31B for another model.
 - The final run is void: a chat did not use the client policy, or the run loaded gate code its tag does not freeze.
-- The tags, labels and second look are not done by the end of the 14th day (UTC) after the final run is done.
+- The tags, labels and second look are not all recorded by the end of the 14th day (UTC) after the day the final run is done.
 
 **Where it stands:**
 - **Done:** the pre-registration (tag `prereg`), the v1 baseline (31 of 40 chats succeeded), one round of agent fixes, the fix check on the 30 practice tasks, Aakash's 50 blind practice labels (locked Dec 7), checker 0.6.1, and its agreement with those labels (kappa), computed once on Dec 9. The judge's agreement was computed once too, on Dec 14, and decides nothing in the gate.

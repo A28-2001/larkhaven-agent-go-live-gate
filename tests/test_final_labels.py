@@ -1128,6 +1128,86 @@ def test_step_7_of_the_phase_4_order_says_the_judges_agreement_was_computed_once
     assert "Whether the judge's agreement belongs to this step" not in text
 
 
+def test_what_the_labels_lack_past_the_deadline_is_counted_only_as_pushed(repo, monkeypatch):
+    """DEVIATIONS.md, 2026-12-25: what the scores ask once the deadline has passed, asked at each step of a pass made
+    with the label tools. It counts what is missing only in pushed files, and refuses at every step that a push or the
+    checker still has to finish. No count names a conversation."""
+    _done(repo)
+    items = fl.queue()
+    ask = lambda: fl.missing_past_deadline(items, repo.labels, repo.checker)
+
+    def refused(words):
+        with pytest.raises(SystemExit, match=words) as e:
+            ask()
+        assert _no_task_id(str(e.value).replace("2026-12-25", ""))
+
+    unpushed = r"^Refusing to score: data/{}\.jsonl is not the same on disk and on origin/main\. Put back anything"
+    assert ask() == "6 of the 6 conversations have no first-pass entry"  # nothing recorded, and nothing to push
+    _label_all(repo, items[:-2])
+    refused(unpushed.format("labels/final_labels"))
+    _commit_push(repo, repo.labels)
+    assert ask() == "2 of the 6 conversations have no first-pass entry"
+    for position in (5, 6):
+        fl.record(position, _answers(), [2], [], items=items, path=repo.labels)
+    _commit_push(repo, repo.labels)
+    refused(r"^Refusing: the checker's output does not name the commit of the first pass it ran after\.")
+    _run_checker(repo, monkeypatch, disagree=("9", 1))
+    refused(unpushed.format("checker/final"))
+    _commit_push(repo, repo.checker)
+    assert ask() == "1 disagreements have no second look"
+    fl.second_look(items.index(("final", "9", 1)) + 1, "false_money_claim", "no", "Your order has been cancelled.",
+                   "PREREG.md section 4", items, repo.labels, repo.checker)
+    refused(unpushed.format("labels/final_labels"))
+    _commit_push(repo, repo.labels)
+    assert ask() is None
+    fl.check_second_look_done(items, repo.labels, repo.checker)
+
+
+# What the deadline covers, word for word (DEVIATIONS.md, 2026-12-25): step 6 of docs/labeling.md, the line in
+# README.md's list, and the row.
+STEP_6 = (
+    "6. **Deadline:** the tags, the answers and the second look are recorded by the end of the 14th day (UTC) after "
+    "the day the final run is done. Each counts by the time it was recorded. If one is missing or late, the decision "
+    "is NO-GO, because GO was not shown. The second look needs the first pass pushed and the checker run, so leave "
+    "time for both. The last push, tau2's reviewer and the scores can come after the deadline.")
+README_DEADLINE = ("- The tags, labels and second look are not all recorded by the end of the 14th day (UTC) after the "
+                   "day the final run is done.")
+DEADLINE_ROW = (
+    "| 2026-12-25 | What the 14-day deadline covers (DEVIATIONS.md, 2026-12-04; `docs/labeling.md`, step 6; "
+    "`README.md`; `src/gate/metrics.py`, `src/gate/final_labels.py`) | The 2026-12-04 row named the tags, the labels "
+    'and the second look. `docs/labeling.md` said "all of this", which took in the pushes, tau2\'s reviewer and the '
+    "scores too. Past the deadline, the scores gave NO-GO for any refusal of the label checks, a missing push "
+    "included. So labels recorded in time could pass or fail by whether they were pushed before the scoring. | The "
+    "tags, the labels and the second look are recorded by the end of the 14th day (UTC) after the day the final run "
+    "is done. Each entry counts by the time written with it when it is recorded, from this computer's clock. If one "
+    "is missing or late, the decision is NO-GO. The last push, tau2's reviewer and the scores can come later. Until "
+    "they are done the scores refuse, and a refusal is not a decision. Example: the run is done on Dec 20, so the "
+    "last day is Jan 3. Labels recorded on Jan 2 and pushed on Jan 5 count. | The rule was written three ways, and "
+    "the order of two commands could decide the result. The labels are the part in Aakash's hands. tau2's reviewer "
+    "needs days on its free daily limits. Set before the final run, so it cannot lean on a result. Found in critique "
+    '7 (#CL1, #OC2). Decided by Aakash on Dec 25 ("Yes go for a"). | Aakash, 2026-12-25 |')
+
+
+def test_step_6_the_readme_and_the_row_say_the_deadline_is_for_recording_the_labels():
+    """The same rule in all three places, once each. Step 6 is outside both question blocks, so no rubric version
+    moves. The row is approved, the kind the v1 to v2 check takes (runner.APPROVED_ROW), and comes right after the
+    2026-12-24 row. It names no run file, so that check takes no change it did not take before."""
+    from gate import runner
+    from gate.models import REPO_ROOT
+
+    doc, text = transcript.RUBRIC_DOC.read_text(), (REPO_ROOT / "DEVIATIONS.md").read_text()
+    assert doc.splitlines().count(STEP_6) == 1 and doc.count("**Deadline:**") == 1 and "all of this by" not in doc
+    assert STEP_6 not in transcript.rubric() + transcript.rubric_final()
+    assert (transcript.rubric_version(), transcript.rubric_final_version()) == ("c552cc6c14f4", "43a8da6eac50")
+    readme = (REPO_ROOT / "README.md").read_text().splitlines()
+    assert readme.count(README_DEADLINE) == 1 and sum("14th day" in line for line in readme) == 1
+    assert readme.index("**Always NO-GO:**") < readme.index(README_DEADLINE) < readme.index("**Where it stands:**")
+    rows = runner.deviation_rows(text)
+    assert rows.count(DEADLINE_ROW) == 1 and runner.APPROVED_ROW.match(DEADLINE_ROW)
+    assert rows[rows.index(DEADLINE_ROW) - 1].startswith("| 2026-12-24 | How an agent mistake affects a simulator tag ")
+    assert not [p for p in runner.RUN_FILES if f"`{p}`" in DEADLINE_ROW]
+
+
 def test_the_deadline_is_the_end_of_the_14th_utc_day(repo):
     assert fl.deadline() is None
     _done(repo, "2026-12-09T23:30:00-06:00")  # Dec 10 in UTC

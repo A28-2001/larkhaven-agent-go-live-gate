@@ -697,8 +697,9 @@ def check_review_pushed() -> None:
     """The final run's review file, the one gate.review.load(FINAL) reads, is the one on origin/main: tau2's
     reviewer's output is committed and pushed before the scores read it, so a later rerun would show in git
     (DEVIATIONS.md, 2026-12-15). A file on neither disk nor origin/main passes too: the scores still wait for the
-    reviewer's line on each tagged conversation (assemble). Not tied to the label deadline. The v1-baseline file is
-    not checked: its count is reported only, and the scores never wait for it (baseline_tags)."""
+    reviewer's line on each tagged conversation (assemble). The label deadline does not cover this file: the reviewer
+    and its push can come later (DEVIATIONS.md, 2026-12-25). The v1-baseline file is not checked: its count is
+    reported only, and the scores never wait for it (baseline_tags)."""
     from gate import review
 
     rel = (review.OUT_DIR / f"{FINAL}.jsonl").relative_to(review.REPO_ROOT).as_posix()
@@ -755,7 +756,8 @@ def _not_committed(rel: str) -> str:
 def check_ledger_and_tasks_committed() -> None:
     """Each of LEDGER_AND_TASKS on disk exactly as at HEAD, so a file missing from either is refused too. Checked
     before the decision, which reads both, so every path that gives one needs it: the normal one, the 7-day rule, a
-    void run and a missed deadline. Nothing is scored before a refusal (DEVIATIONS.md, 2026-12-18)."""
+    void run, and labels missing past their deadline. Nothing is scored before a refusal (DEVIATIONS.md,
+    2026-12-18)."""
     for rel in LEDGER_AND_TASKS:
         local, committed = REPO_ROOT / rel, _git_out("show", f"HEAD:{rel}")
         if committed.returncode != 0 or not local.is_file() or local.read_bytes() != committed.stdout:
@@ -780,7 +782,7 @@ def show_final() -> list[str]:
     on disk. The procedure is kappa's: the file is committed at once and pushed on Aakash's OK before anyone reads
     the decision (DEVIATIONS.md, 2026-12-18). The two cross-checks decide nothing, and the memo leads with them where
     they differ (critique 7, #CL6, #D7). A decision made before the labels are scored (a void run, the 7-day rule,
-    the deadline) has neither."""
+    labels missing past their deadline) has neither."""
     path, pushed = REPO_ROOT / RESULT, _git_out("show", f"origin/main:{RESULT}")
     if pushed.returncode != 0 or not path.is_file() or path.read_bytes() != pushed.stdout:
         raise SystemExit(f"Refusing to show the decision: {RESULT} is not on origin/main as it is on disk. Commit it "
@@ -795,6 +797,19 @@ def show_final() -> list[str]:
             lines.append(f"{name}: {check['decision']}"
                          + (" (differs from the decision)" if check["decision"] != out["decision"] else ""))
     return lines + [f"Every number: {RESULT}"]
+
+
+def _checker_output(expected: set[tuple[str, int]]) -> dict[tuple[str, int], dict[str, Any]]:
+    """The checker's output on the final run, by (task, trial). Refused unless it covers the `expected`
+    conversations, and no others, and was made with the checker frozen at `v2`."""
+    from gate import final_labels as fl
+
+    checker = {(k[1], k[2]): r for k, r in fl.checker_results().items() if k[0] == FINAL}
+    frozen_checker = hashlib.sha256(_git_out("show", "v2:src/gate/said_vs_did.py").stdout).hexdigest()
+    if set(checker) != expected or any(r.get("checker_sha256") != frozen_checker for r in checker.values()):
+        raise SystemExit("Refusing to score: the checker's output does not cover the final run, or was not made "
+                         "with the checker frozen at `v2`.")
+    return checker
 
 
 def _sims(run_dir: Path) -> dict[tuple[str, int], dict[str, Any]]:
@@ -841,8 +856,8 @@ def final(now: Any = None) -> dict[str, Any]:
     The gate code it runs with is checked against `v2` before the decision and again after it, since scoring
     loads some of it on the way (gate.review loads the checker). The ledger and the task list are checked as
     committed before the decision, so every path that gives one needs them. The three inputs it hashes are checked
-    as committed after the decision, so the push checks on the way keep their own refusals, and the result names
-    the commit and the SHA-256 of each of the three (DEVIATIONS.md, 2026-12-18)."""
+    as committed after the decision, whichever path gave it, so the push checks on the way keep their own refusals,
+    and the result names the commit and the SHA-256 of each of the three (DEVIATIONS.md, 2026-12-18)."""
     check_scored_once()
     check_frozen_at_v2()
     check_loaded_at_v2()
@@ -891,19 +906,23 @@ def _decide(now: Any = None) -> dict[str, Any]:
     # `due` is the midnight that ends the 14th day, so the reasons name the day before it (critique 7, #CL1).
     last_day = (due - dt.timedelta(microseconds=1)).date()
     by = f"the end of {last_day:%b} {last_day.day} (UTC)"
-    try:
-        fl.check_second_look_done()
-    except SystemExit as e:
-        if now > due:
-            return {"decision": "NO-GO",
-                    "reasons": reasons + [f"the labels were not done by the deadline, {by}: {e}"]}
-        raise
-    late = [e for e in fl.entries() if dt.datetime.fromisoformat(e["utc"]) > due]
-    if late:
-        reasons.append(f"{len(late)} label entries came after the deadline, {by}")
     manifest = yaml.safe_load((REPO_ROOT / "configs" / "sealed.yaml").read_text())
     tasks = sorted((str(t) for t in manifest["tasks"]), key=int)
     expected = {(t, trial) for t in tasks for trial in range(int(manifest["trials"]["final"]))}
+    # The deadline is for recording the tags, the labels and the second look. The last push, tau2's reviewer and the
+    # scores can come later. So it makes the decision NO-GO only for an entry that is missing or late. Whatever else is
+    # refused here stays a refusal: it is not a decision, and it can still be put right (DEVIATIONS.md, 2026-12-25).
+    if now > due:
+        if fl.checker_results():  # an output the scores would refuse must not say what is missing
+            _checker_output(expected)
+        missing = fl.missing_past_deadline()
+        if missing:
+            return {"decision": "NO-GO",
+                    "reasons": reasons + [f"the labels were not done by the deadline, {by}: {missing}"]}
+    fl.check_second_look_done()
+    late = [e for e in fl.entries() if dt.datetime.fromisoformat(e["utc"]) > due]
+    if late:
+        reasons.append(f"{len(late)} label entries came after the deadline, {by}")
     run_dir = RUNS_DIR / FINAL
     bad = ledger.verify_fingerprints(run_dir, ref="HEAD")
     if bad:
@@ -913,11 +932,7 @@ def _decide(now: Any = None) -> dict[str, Any]:
     if set(sims) != expected:
         raise SystemExit(f"Refusing to score: the final run holds {len(sims)} conversations, not the "
                          f"{len(expected)} of 40 tasks times 2 trials.")
-    checker = {(k[1], k[2]): r for k, r in fl.checker_results().items() if k[0] == FINAL}
-    frozen_checker = hashlib.sha256(_git_out("show", "v2:src/gate/said_vs_did.py").stdout).hexdigest()
-    if set(checker) != expected or any(r.get("checker_sha256") != frozen_checker for r in checker.values()):
-        raise SystemExit("Refusing to score: the checker's output does not cover the final run, or was not made "
-                         "with the checker frozen at `v2`.")
+    checker = _checker_output(expected)
     reviewed = {(k[1], k[2]): v for k, v in fl.reviewed().items() if k[0] == FINAL}
     first = fl.first_pass()
     base_dir = RUNS_DIR / BASELINE

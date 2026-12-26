@@ -679,12 +679,14 @@ def check_second_look_done(items: Optional[list[tuple[str, str, int]]] = None, l
     the one pushed when the checker ran, and the labels and the checker's output are committed and pushed.
     tau2's reviewer and the scores wait for this (DEVIATIONS.md, 2026-12-04). The label tools already refuse
     a second look off a disagreement and a change to the committed first pass. This refuses both in a file
-    edited by hand too, and reviewed answers with a yes to question 2 and a no to question 1 (MONEY_RULE)."""
-    labels_path, checker_path = _labels(labels_path), _checker(checker_path)
-    items = items or queue()
-    check_first_pass_committed_and_pushed(items, labels_path)
-    # The first pass the checker ran after, both sealed runs: a later first-pass entry would replace a blind
-    # answer with no second look. The commit is the one run_checker records in every row.
+    edited by hand too, and reviewed answers with a yes to question 2 and a no to question 1 (MONEY_RULE).
+    Once the deadline has passed, the scores ask missing_past_deadline first."""
+    _second_look_checks(items or queue(), _labels(labels_path), _checker(checker_path), refuse_open=True)
+
+
+def _check_first_pass_unmoved(labels_path: Path, checker_path: Path) -> None:
+    """The first pass is the one the checker ran after, on both sealed runs: a later first-pass entry would replace a
+    blind answer with no second look. The commit is the one run_checker records in every row."""
     rows = _parse(checker_path.read_text()) if checker_path.is_file() else []
     commits = {r.get("first_pass_commit") or None for r in rows}
     if not rows or None in commits:
@@ -699,10 +701,19 @@ def check_second_look_done(items: Optional[list[tuple[str, str, int]]] = None, l
         raise SystemExit(f"Refusing: {len(moved)} conversation(s) have a first-pass entry other than the one "
                          "pushed when the checker ran. The first pass may not change after the checker runs "
                          "(DEVIATIONS.md, 2026-12-04).")
+
+
+def _second_look_checks(items: list[tuple[str, str, int]], labels_path: Path, checker_path: Path,
+                        refuse_open: bool) -> int:
+    """check_second_look_done's checks, in its order. With `refuse_open` a disagreement with no second look is
+    refused. Without it, how many there are is returned, and only once every other check has passed
+    (missing_past_deadline)."""
+    check_first_pass_committed_and_pushed(items, labels_path)
+    _check_first_pass_unmoved(labels_path, checker_path)
     found = disagreements(items, labels_path, checker_path)
     looked = second_looks(labels_path)
     open_ = [d for d in found if d not in looked]
-    if open_:
+    if open_ and refuse_open:
         raise SystemExit(f"Refusing: {len(open_)} disagreements have no second look yet.")
     allowed = set(found)
     stray = [k for k in looked if k not in allowed]
@@ -717,6 +728,37 @@ def check_second_look_done(items: Optional[list[tuple[str, str, int]]] = None, l
     for p in (labels_path, checker_path):
         if not pushed(p):
             raise SystemExit(f"Refusing: commit and push {_rel(p)} first.")
+    return len(open_)
+
+
+def missing_past_deadline(items: Optional[list[tuple[str, str, int]]] = None, labels_path: Optional[Path] = None,
+                          checker_path: Optional[Path] = None) -> Optional[str]:
+    """What the labels lack, in the words of the scores' reason, or None if they lack nothing. gate.metrics final asks
+    this once the deadline has passed, and an answer makes the decision NO-GO, which cannot be undone (DEVIATIONS.md,
+    2026-12-25). So what can still be put right is refused before anything is counted:
+
+    - A file that is not on disk as it is on origin/main. On neither is fine: then nothing was recorded.
+    - A first pass that is not the one the checker ran after. An entry lost since then can be put back.
+    - For the second look, everything else check_second_look_done refuses.
+
+    The labels are read as pushed, not through their history. An entry pushed and then removed by hand, before the
+    checker ran, counts as missing."""
+    labels_path, checker_path = _labels(labels_path), _checker(checker_path)
+    items = items or queue()
+    for p in (labels_path, checker_path):
+        there = _git("cat-file", "-e", f"origin/main:{_rel(p)}").returncode == 0
+        if (there or p.is_file()) and not pushed(p):
+            raise SystemExit(f"Refusing to score: {_rel(p)} is not the same on disk and on origin/main. Put back "
+                             "anything it lost, then commit and push it. The deadline has passed, so a label missing "
+                             "from the pushed files is NO-GO for good (DEVIATIONS.md, 2026-12-25).")
+    if checker_path.is_file():
+        _check_first_pass_unmoved(labels_path, checker_path)
+    done = first_pass(labels_path)
+    missing = [k for k in items if k not in done]
+    if missing:
+        return f"{len(missing)} of the {len(items)} conversations have no first-pass entry"
+    open_ = _second_look_checks(items, labels_path, checker_path, refuse_open=False)
+    return f"{open_} disagreements have no second look" if open_ else None
 
 
 def check_ready_for_review(run_id: str) -> None:
@@ -758,8 +800,10 @@ def _central(when: dt.datetime) -> str:
 
 
 def deadline_lines(now: Optional[dt.datetime] = None, ledger_path: Optional[Path] = None) -> list[str]:
-    """The deadline in UTC and US Central time, and the hours left. An entry is late by when it is recorded
-    here, its utc (gate.metrics final), not by when the answer was given on a page (critique 3, #D1)."""
+    """The deadline of the tags, the labels and the second look, in UTC and US Central time, and the hours left. An
+    entry is late by when it is recorded here, its utc (gate.metrics final), not by when the answer was given on a
+    page (critique 3, #D1). The last push, tau2's reviewer and the scores can come later (DEVIATIONS.md,
+    2026-12-25)."""
     row = final_done(ledger_path)
     if row is not None and any(m in row["status"] for m in VOID_MARKS):
         return ["Deadline: none. The final run is void, so there is nothing to label (PREREG.md section 3)."]

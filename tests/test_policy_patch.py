@@ -995,8 +995,8 @@ LOCK_ROW = (
 
 def test_the_scores_lock_row_is_one_the_v1_to_v2_check_takes(tmp_path, monkeypatch):
     """The row for locking the scores (critique 7, B1), as written: dated, approved by Aakash with a date, right
-    after the template row, and right before the tag-order row (2026-12-24), the table's last row now. Of the files it
-    names, only `src/gate/runner.py` is a run file.
+    after the template row, and right before the tag-order row (2026-12-24). Of the files it names, only
+    `src/gate/runner.py` is a run file.
     That change goes in the same commit as the row (the 2026-12-15 row, CS1), so `git log v1..v2` ties it to the row,
     and with the row the v1 to v2 check takes it. Without the row it is refused."""
     text = (runner.REPO_ROOT / "DEVIATIONS.md").read_text()
@@ -1057,20 +1057,21 @@ TAG_ORDER_ROW = (
     "first mistake on each tagged chat\"). | Aakash, 2026-12-24 |")
 
 
-def test_the_tag_order_row_is_the_last_row_and_names_no_run_file(tmp_path, monkeypatch):
+def test_the_tag_order_row_follows_the_scores_lock_row_and_names_no_run_file(tmp_path, monkeypatch):
     """The row for the agent's first mistake (critique 7, B2), as written: dated, approved by Aakash with a date, and
-    right after the scores-lock row, as the table's last row. It names four files, and none is a run file, so the v1
-    to v2 check takes no change it did not take before: with the row added between `v1` and `v2`, it reads the row
-    as a new approved row and goes on."""
+    right after the scores-lock row, with only later rows after it. It names four files, and none is a run file, so
+    the v1 to v2 check takes no change it did not take before: with the row added between `v1` and `v2`, it reads the
+    row as a new approved row and goes on."""
     text = (runner.REPO_ROOT / "DEVIATIONS.md").read_text()
     rows = runner.deviation_rows(text)
-    assert rows.count(TAG_ORDER_ROW) == 1 and rows[-1] == TAG_ORDER_ROW and runner.APPROVED_ROW.match(TAG_ORDER_ROW)
+    assert rows.count(TAG_ORDER_ROW) == 1 and runner.APPROVED_ROW.match(TAG_ORDER_ROW)
     assert TAG_ORDER_ROW.startswith("| 2026-12-24 | How an agent mistake affects a simulator tag (")
     assert TAG_ORDER_ROW.endswith('Decided by Aakash on Dec 24 ("note the agent\'s first mistake on each tagged '
                                   'chat"). | Aakash, 2026-12-24 |')
     lines = text.splitlines()
     at = lines.index(TAG_ORDER_ROW)
-    assert lines[at - 1] == LOCK_ROW and lines[at + 1:at + 3] == ["", "## Flagged tau2 issues (not changed)"]
+    end = next(i for i in range(at, len(lines)) if not lines[i].startswith("|"))  # later rows come between
+    assert lines[at - 1] == LOCK_ROW and lines[end:end + 2] == ["", "## Flagged tau2 issues (not changed)"]
     what = TAG_ORDER_ROW.split(" | ")[1]
     named = ("docs/simulator_tagging.md", "src/gate/final_labels.py", "src/gate/metrics.py", "src/gate/sim_audit.py")
     assert [p for p in named if f"`{p}`" in what] == list(named)
